@@ -15,6 +15,7 @@ import type {
   ContestInput, CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, PatchElectionRequest, TrusteeKeyRequest,
 } from "./dto.js";
 import { sealIssuerSecret } from "./issuer-key.js";
+import { checkOptionDetail, materialsOf } from "./materials.js";
 import { effectiveStatus, type Rules } from "./status.js";
 
 /** 선거인이 이보다 적으면 실시간 투표율을 고를 수 없고, 투표율 페이지에서 인원수를 감춘다 (DESIGN 8.7). */
@@ -81,7 +82,8 @@ export class ElectionsService {
         winRule: (c.winRule ?? undefined) as Prisma.InputJsonObject | undefined,
         options: {
           create: options.map((o, i) => ({
-            order: i, number: o.number ?? null, label: o.label, detail: (o.detail ?? undefined) as Prisma.InputJsonObject | undefined,
+            order: i, number: o.number ?? null, label: o.label,
+            detail: checkOptionDetail(o.detail, o.label) as Prisma.InputJsonObject | undefined,
           })),
         },
       };
@@ -326,7 +328,10 @@ export class ElectionsService {
   }
 
   async detail(user: RequestUser, id: string): Promise<ElectionDetail> {
-    const e = await this.prisma.election.findUnique({ where: { id } });
+    const e = await this.prisma.election.findUnique({
+      where: { id },
+      include: { contests: { orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } } },
+    });
     if (!e) throw notFound("선거를 찾을 수 없습니다.");
     const [entry, trustee, perms] = await Promise.all([
       this.entryOf(user, id),
@@ -341,6 +346,11 @@ export class ElectionsService {
     }
     return {
       id: e.id, title: e.title, election: electionJsonOf(e), status: effectiveStatus(e, this.clock.now()),
+      // 선택지의 순서는 ElectionJson.contests[].options 와 같다. 참고 자료는 여기에만 있고 선거 정의에는 들어가지 않는다.
+      contests: e.contests.map((c) => ({
+        title: c.title, type: c.type,
+        options: c.options.map((o) => ({ label: o.label, number: o.number, materials: materialsOf(o.detail) })),
+      })),
       opensAt: e.opensAt, closesAt: e.closesAt, boxUrl: this.config.boxPublicUrl, rules: e.rules,
       turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin,
       me: {

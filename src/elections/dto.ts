@@ -6,6 +6,8 @@ import {
   Matches, Max, MaxLength, Min, ValidateNested,
 } from "class-validator";
 
+import { MATERIAL_KINDS, type MaterialKind } from "./materials.js";
+
 export const CONTEST_TYPES = ["SINGLE", "YES_NO"] as const;
 
 export class OptionInput {
@@ -17,7 +19,12 @@ export class OptionInput {
   @IsOptional() @IsInt() @Min(0)
   number?: number;
 
-  @ApiPropertyOptional({ type: Object, description: "소속, 공약 링크 등" })
+  @ApiPropertyOptional({
+    type: Object,
+    description:
+      "소속 등 덧붙이는 정보. `materials: [{ kind: \"POLICY\" | \"POSTER\" | \"OTHER\", title, url }]` 로 참고 자료 링크를 붙인다"
+      + "(선택지마다 10개까지, 제목 1–80자, 주소는 https 만 2000자까지). 어기면 400 INVALID_MATERIAL.",
+  })
   @IsOptional() @IsObject()
   detail?: Record<string, unknown>;
 }
@@ -171,10 +178,29 @@ export class MeInElection {
   @ApiProperty({ type: [String], description: "이 선거에 대해 가진 권한" }) permissions!: string[];
 }
 
+export class MaterialDto {
+  @ApiProperty({ enum: MATERIAL_KINDS, description: "POLICY: 정책자료집, POSTER: 포스터, OTHER: 기타 자료" }) kind!: MaterialKind;
+  @ApiProperty() title!: string;
+  @ApiProperty({ description: "https 주소" }) url!: string;
+}
+
+export class VoterOptionDto {
+  @ApiProperty() label!: string;
+  @ApiProperty({ type: Number, nullable: true }) number!: number | null;
+  @ApiProperty({ type: [MaterialDto], description: "참고 자료 링크. 없으면 빈 배열" }) materials!: MaterialDto[];
+}
+
+export class VoterContestDto {
+  @ApiProperty() title!: string;
+  @ApiProperty() type!: string;
+  @ApiProperty({ type: [VoterOptionDto], description: "ElectionJson.contests[].options 와 같은 순서" }) options!: VoterOptionDto[];
+}
+
 export class ElectionDetail {
   @ApiProperty() id!: string;
   @ApiProperty() title!: string;
   @ApiProperty({ type: Object, nullable: true, description: "gpyo-crypto 의 ElectionJson. 확정 전에는 null" }) election!: unknown;
+  @ApiProperty({ type: [VoterContestDto], description: "문항과 선택지, 선택지별 참고 자료. 초안에서도 온다" }) contests!: VoterContestDto[];
   @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED"] }) status!: string;
   @ApiProperty({ format: "date-time" }) opensAt!: Date;
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
