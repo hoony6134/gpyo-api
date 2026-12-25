@@ -1,10 +1,10 @@
 # 기여 안내
 
-지표에 관심을 가져 주셔서 고맙습니다. 지표가 어떻게 동작하는지는 [설계 문서](https://github.com/hoony6134/gpyo-docs)와 서비스의 오픈소스 안내 화면(`/open-source`)에 있습니다.
+지표에 관심을 가져 주셔서 고맙습니다. 지표가 어떻게 동작하는지는 서비스의 [오픈소스 안내 화면](https://gpyo.vercel.app/open-source)에 있습니다.
 
 ## 이슈
 
-고칠 점이나 제안은 이 저장소의 이슈에 남겨 주세요. 어느 저장소의 일인지 모르겠으면 [gpyo-docs](https://github.com/hoony6134/gpyo-docs/issues)에 남기시면 됩니다.
+고칠 점이나 제안은 이 저장소의 이슈에 남겨 주세요. 어느 저장소의 일인지 모르겠으면 [gpyo-web](https://github.com/hoony6134/gpyo-web/issues)에 남기시면 됩니다.
 
 보안 취약점은 이슈로 올리지 말고 [SECURITY.md](SECURITY.md)의 방법으로 알려 주세요.
 

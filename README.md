@@ -5,7 +5,7 @@
 - 로그인(인포팀 계정 OIDC ID 토큰 검증 → 세션 JWT), 권한(RBAC + ACL), 명단 올리기와 버전 관리, 선거 초안·확정·종료·개표 결과 저장·공표, 투표율, 감사 로그를 맡습니다.
 - 비밀투표의 투표권은 은닉 서명으로 발급합니다. 이 서비스는 가려진 값에만 서명하고, 가려진 값도 서명도 저장하지 않습니다. **이 DB에는 "누가 투표권을 받았는지"까지만 있고 표의 내용은 없습니다.** 표는 다른 저장소·다른 DB인 [gpyo-box](https://github.com/hoony6134/gpyo-box)에만 있습니다.
 - 표를 열 수 있는 키는 이 서비스에 없습니다. 개표는 투표함의 공개 게시판을 받아 `gpyo-crypto` 의 `verifyBoard` 로 전부 다시 검증한 뒤 결과만 저장합니다.
-- HTTP 규약은 [gpyo-docs/API.md](https://github.com/hoony6134/gpyo-docs/blob/main/API.md), 암호 규약은 [gpyo-crypto/PROTOCOL.md](https://github.com/hoony6134/gpyo-crypto/blob/main/PROTOCOL.md) 입니다. 암호 코드는 여기서 다시 구현하지 않고 `gpyo-crypto` 를 그대로 씁니다.
+- 암호 규약은 [gpyo-crypto/PROTOCOL.md](https://github.com/hoony6134/gpyo-crypto/blob/main/PROTOCOL.md) 입니다. 암호 코드는 여기서 다시 구현하지 않고 `gpyo-crypto` 를 그대로 씁니다.
 
 ## 실행
 
