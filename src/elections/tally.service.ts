@@ -316,7 +316,7 @@ export class TallyService {
     const r = await this.prisma.tallyResult.findUnique({ where: { electionId: id } });
     if (!e || !r) throw notFound("개표 결과가 없습니다.");
     return {
-      status: e.status, ballotType: e.ballotType,
+      status: e.status, visibility: e.visibility, ballotType: e.ballotType,
       counts: r.counts as number[][], outcome: r.outcome, electorate: r.electorateCount, issued: r.issuedCount,
       ballots: r.ballotCount, boardHeadHash: r.boardHeadHash, publishedAt: r.publishedAt,
       extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason,
@@ -324,7 +324,7 @@ export class TallyService {
   }
 
   /**
-   * 공표된 결과 또는 종결 공고. 로그인 없이 볼 수 있다.
+   * 공표된 결과 또는 종결 공고. 공개 범위가 PUBLIC 이면 로그인 없이 볼 수 있다.
    * - 공표됨: 득표와 판정.
    * - 미개표 종결: 표를 열지 않았으므로 득표는 없고 투표율과 개표 기준, 사유만.
    * - 취소: 사유만. 무효 처리: 사유만(공표했던 득표는 내리고, 감사 기록에는 남는다).
@@ -338,19 +338,19 @@ export class TallyService {
     if (e.status === "CLOSED_UNOPENED") {
       const t = await this.turnoutOf(this.prisma, id);
       return {
-        status: e.status, ballotType: e.ballotType, ...none, electorate: t.electorate, issued: t.issued,
+        status: e.status, visibility: e.visibility, ballotType: e.ballotType, ...none, electorate: t.electorate, issued: t.issued,
         outcome: { turnoutPct: pct(t.valid, t.electorate), quorum: quorumOf(e.rules as Rules, t.electorate, t.valid), contests: [], decisions: [] },
         ...tail,
       };
     }
     // 초안에서 취소한 선거는 공고한 적이 없다
     if ((e.status === "CANCELLED" && e.frozenAt) || e.status === "INVALIDATED") {
-      return { status: e.status, ballotType: e.ballotType, ...none, electorate: null, issued: null, outcome: null, ...tail };
+      return { status: e.status, visibility: e.visibility, ballotType: e.ballotType, ...none, electorate: null, issued: null, outcome: null, ...tail };
     }
     const r = await this.prisma.tallyResult.findUnique({ where: { electionId: id } });
     if (e.status !== "PUBLISHED" || !r || !r.publishedAt) throw notFound("공표된 결과가 없습니다.");
     return {
-      status: e.status, ballotType: e.ballotType,
+      status: e.status, visibility: e.visibility, ballotType: e.ballotType,
       counts: r.counts as number[][], outcome: r.outcome, electorate: r.electorateCount, issued: r.issuedCount,
       ballots: r.ballotCount, boardHeadHash: r.boardHeadHash, publishedAt: r.publishedAt, ...tail,
     };

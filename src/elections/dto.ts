@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
-import { BallotType, KeyMode, TurnoutVisibility } from "@prisma/client";
+import { BallotType, ElectionVisibility, KeyMode, TurnoutVisibility } from "@prisma/client";
 import { Type } from "class-transformer";
 import {
   ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsISO8601, IsNotEmpty, IsObject, IsOptional, IsString,
@@ -121,6 +121,10 @@ export class CreateElectionRequest {
   @ApiProperty({ enum: TurnoutVisibility }) @IsEnum(TurnoutVisibility)
   turnoutVisibility!: TurnoutVisibility;
 
+  @ApiPropertyOptional({ enum: ElectionVisibility, default: "PUBLIC", description: "공개 범위. PUBLIC = 주소를 아는 누구나, MEMBERS = 로그인한 사용자, ELECTORATE = 선거인·개표 위원·관리 권한이 있는 사람만" })
+  @IsOptional() @IsEnum(ElectionVisibility)
+  visibility?: ElectionVisibility;
+
   @ApiProperty({ description: "투표율 갱신 주기(분). 0 = 실시간, -1 = 마감 후에만" })
   @IsInt() @Min(-1) @Max(1440)
   turnoutRefreshMin!: number;
@@ -185,6 +189,10 @@ export class PatchElectionRequest {
 
   @ApiPropertyOptional({ enum: TurnoutVisibility }) @IsOptional() @IsEnum(TurnoutVisibility)
   turnoutVisibility?: TurnoutVisibility;
+
+  @ApiPropertyOptional({ enum: ElectionVisibility, description: "공개 범위. PUBLIC = 주소를 아는 누구나, MEMBERS = 로그인한 사용자, ELECTORATE = 선거인·개표 위원·관리 권한이 있는 사람만" })
+  @IsOptional() @IsEnum(ElectionVisibility)
+  visibility?: ElectionVisibility;
 
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(-1) @Max(1440)
   turnoutRefreshMin?: number;
@@ -298,6 +306,7 @@ export class ClosingDto {
 export class ClosingResponse {
   @ApiProperty() id!: string;
   @ApiProperty() status!: string;
+  @ApiProperty({ enum: ElectionVisibility, description: "공개 범위. PUBLIC = 주소를 아는 누구나, MEMBERS = 로그인한 사용자, ELECTORATE = 선거인·개표 위원·관리 권한이 있는 사람만" }) visibility!: ElectionVisibility;
   @ApiProperty({ type: KeyModeDto, nullable: true, description: "개표 위원 키의 방식과 위원 수. 기명투표면 null" }) keyMode!: KeyModeDto | null;
   @ApiProperty({ type: String, nullable: true, description: "선거 공개키 (16진)" }) publicKey!: string | null;
   @ApiProperty({ type: ClosingDto, nullable: true, description: "마감 공고. 투표가 끝나기 전이거나 투표함에서 아직 읽지 못했으면 null" }) closing!: ClosingDto | null;
@@ -399,6 +408,7 @@ export class ElectionDetail {
   @ApiProperty({ description: "투표함(gpyo-box) 주소" }) boxUrl!: string;
   @ApiProperty({ type: Object }) rules!: unknown;
   @ApiProperty({ enum: TurnoutVisibility }) turnoutVisibility!: TurnoutVisibility;
+  @ApiProperty({ enum: ElectionVisibility, description: "공개 범위. PUBLIC = 주소를 아는 누구나, MEMBERS = 로그인한 사용자, ELECTORATE = 선거인·개표 위원·관리 권한이 있는 사람만" }) visibility!: ElectionVisibility;
   @ApiProperty() turnoutRefreshMin!: number;
   @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
   @ApiProperty({ enum: ELECTORATE_MODES, description: "OPEN 이면 명부 없이 로그인한 모든 사용자가 참여한다" }) electorateMode!: string;
@@ -424,6 +434,8 @@ export class TurnoutResponse {
   @ApiProperty({ type: Number, nullable: true }) quorumPct!: number | null;
   @ApiProperty({ type: Boolean, nullable: true }) quorumMet!: boolean | null;
   @ApiProperty() status!: string;
+  @ApiProperty({ enum: ElectionVisibility, description: "공개 범위. PUBLIC = 주소를 아는 누구나, MEMBERS = 로그인한 사용자, ELECTORATE = 선거인·개표 위원·관리 권한이 있는 사람만" }) visibility!: ElectionVisibility;
+  @ApiProperty({ enum: TurnoutVisibility, description: "투표율 페이지의 공개 범위. 선거의 공개 범위를 지난 사람에게 한 번 더 적용한다" }) turnoutVisibility!: TurnoutVisibility;
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
   @ApiPropertyOptional({ description: "투표 기간을 연장한 횟수. 연장한 적이 없으면 빠진다" }) extensions?: number;
   @ApiPropertyOptional({ type: () => [MilestoneDto], description: "투표율 마일스톤(낮은 것부터). 두지 않았으면 빠진다. 개표를 막지 않는 표시일 뿐이다" }) milestones?: MilestoneDto[];
@@ -464,6 +476,7 @@ export class ElectionAdminView {
   @ApiProperty({ type: String, nullable: true }) groupVersionId!: string | null;
   @ApiProperty({ type: String, nullable: true }) categoryFilter!: string | null;
   @ApiProperty({ enum: TurnoutVisibility }) turnoutVisibility!: TurnoutVisibility;
+  @ApiProperty({ enum: ElectionVisibility, description: "공개 범위. PUBLIC = 주소를 아는 누구나, MEMBERS = 로그인한 사용자, ELECTORATE = 선거인·개표 위원·관리 권한이 있는 사람만" }) visibility!: ElectionVisibility;
   @ApiProperty() turnoutRefreshMin!: number;
   @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
   @ApiProperty({ type: String, format: "date-time", nullable: true }) frozenAt!: Date | null;
@@ -497,6 +510,7 @@ export class ElectionAdminView {
 
 export class ResultResponse {
   @ApiProperty({ enum: ["PUBLISHED", "CLOSED_UNOPENED", "CANCELLED", "INVALIDATED"], description: "PUBLISHED 가 아니면 개표 결과가 아니라 종결 공고다" }) status!: string;
+  @ApiProperty({ enum: ElectionVisibility, description: "공개 범위. PUBLIC = 주소를 아는 누구나, MEMBERS = 로그인한 사용자, ELECTORATE = 선거인·개표 위원·관리 권한이 있는 사람만" }) visibility!: ElectionVisibility;
   @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
   @ApiProperty({ type: "array", nullable: true, items: { type: "array", items: { type: "number" } }, description: "[문항][칸] 득표. 칸은 단일 선택·찬반이면 선택지, 순위 선택이면 순위 조합이다(조합의 순서는 outcome.contests[k].ranked.tuples). 표를 열지 않았으면 null" }) counts!: number[][] | null;
   @ApiProperty({ type: Object, nullable: true, description: "투표율·개표 기준·문항별 최다 득표(contests)와 당선·가결 판정(decisions). 순위 선택 문항은 contests[k].type 이 \"ranked\" 이고 contests[k].ranked 에 단계별 탈락·이양 결과가 있다" }) outcome!: unknown;
@@ -538,6 +552,18 @@ export class ReleaseResponse {
   @ApiProperty() id!: string;
   @ApiProperty() status!: string;
   @ApiProperty({ description: "복호화 제출을 받는 상태인지" }) released!: boolean;
+}
+
+export class VisibilityRequest {
+  @ApiProperty({ enum: ElectionVisibility, description: "공개 범위. PUBLIC = 주소를 아는 누구나, MEMBERS = 로그인한 사용자, ELECTORATE = 선거인·개표 위원·관리 권한이 있는 사람만" })
+  @IsEnum(ElectionVisibility)
+  visibility!: ElectionVisibility;
+}
+
+export class VisibilityResponse {
+  @ApiProperty() id!: string;
+  @ApiProperty({ enum: ElectionVisibility }) visibility!: ElectionVisibility;
+  @ApiProperty({ description: "값이 바뀌었는지. 같은 값을 다시 보내면 false 이고 감사 기록도 남지 않는다" }) changed!: boolean;
 }
 
 export class IdResponse {

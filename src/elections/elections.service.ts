@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { type Election, Prisma } from "@prisma/client";
+import { type Election, type ElectionVisibility, Prisma } from "@prisma/client";
 import { electionKey, type ElectionJson, keyMode, ristretto, scheme, token as blindToken, trusteeCtx } from "gpyo-crypto";
 import { AuditService } from "../audit/audit.service.js";
 import type { RequestUser } from "../auth/decorators.js";
@@ -21,6 +21,7 @@ import { checkOptionDetail, materialsOf } from "./materials.js";
 import { openRosterHash, turnoutCounts } from "./open-electorate.js";
 import { WIN_RULE_KINDS, WIN_SUBJECTS } from "./outcome.js";
 import { checkBallotSize, contestJson, orderedContest, rankedSettings } from "./ranked.js";
+import { VISIBILITY_SETTLED, VISIBILITY_WIDTH } from "./visibility.js";
 import { APPROVAL_KINDS, effectiveStatus, MAX_APPROVERS, parseMilestones, quorumOf, type Rules } from "./status.js";
 
 /** 선거인이 이보다 적으면 실시간 투표율을 고를 수 없고, 투표율 페이지에서 인원수를 감춘다 (DESIGN 8.7). */
@@ -180,6 +181,7 @@ export class ElectionsService {
           electorateMode: openMode ? "OPEN" : "ROSTER",
           electorateTotal: body.electorateTotal ?? null, electorateNote: body.electorateNote?.trim() || null,
           turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin, ballotType: body.ballotType,
+          visibility: body.visibility ?? "PUBLIC",
           ...(approvalRules ? { approvalRules } : {}),
           createdById: user.id, contests: { create: contests },
         },
@@ -230,6 +232,7 @@ export class ElectionsService {
           electorateTotal: body.electorateTotal,
           electorateNote: body.electorateNote === undefined ? undefined : body.electorateNote?.trim() || null,
           turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin,
+          visibility: body.visibility,
           ballotType: body.ballotType, approvalRules,
           ...(dropSnapshot ? { electorateTakenAt: null } : {}),
           ...(contests ? { contests: { create: contests } } : {}),
@@ -237,7 +240,11 @@ export class ElectionsService {
       });
       await this.audit.append({
         actorId: user.id, action: "election.edit", resourceType: "ELECTION", resourceId: id,
-        detail: { fields: Object.keys(body).filter((k) => (body as Record<string, unknown>)[k] !== undefined).sort(), ...(dropSnapshot ? { electorateSnapshotDropped: true } : {}) },
+        detail: {
+          fields: Object.keys(body).filter((k) => (body as Record<string, unknown>)[k] !== undefined).sort(),
+          ...(dropSnapshot ? { electorateSnapshotDropped: true } : {}),
+          ...(body.visibility !== undefined && body.visibility !== e.visibility ? { visibility: { from: e.visibility, to: body.visibility } } : {}),
+        },
       }, tx);
       if (keyChanged) {
         // 방식이 바뀌면 맡겨 둔 키도 다른 종류의 것이라 쓸 수 없다. t 만 바뀐 문턱 방식에서는 위원의 비밀을 그대로 쓴다.
@@ -246,6 +253,27 @@ export class ElectionsService {
       }
       return { id, status: "DRAFT" };
     }).catch(rosterGone);
+  }
+
+  /**
+   * 공개 범위를 바꾼다. 초안뿐 아니라 확정한 뒤에도 되고, 바꿀 때마다 앞뒤 값이 감사 기록에 남는다.
+   * 결과를 공표했거나 선거가 끝난 뒤(공표, 미개표 종결, 취소, 무효)에는 넓히는 것만 된다: 이미 공고한 것을 거둘 수는 없다.
+   * 범위를 좁혀도 그 전에 주소나 공개 기록을 받아 둔 사람에게서 되찾을 수는 없다.
+   */
+  async setVisibility(user: RequestUser, id: string, to: ElectionVisibility) {
+    return this.prisma.$transaction(async (tx) => {
+      const e = await this.lock(tx, id);
+      if (e.visibility === to) return { id, visibility: to, changed: false };
+      if (VISIBILITY_SETTLED.includes(e.status) && VISIBILITY_WIDTH[to] < VISIBILITY_WIDTH[e.visibility]) {
+        throw conflict("VISIBILITY_NARROW_AFTER_END", "결과를 공표했거나 끝난 선거의 공개 범위는 넓힐 수만 있습니다.");
+      }
+      await tx.election.update({ where: { id }, data: { visibility: to } });
+      await this.audit.append({
+        actorId: user.id, action: "election.visibility", resourceType: "ELECTION", resourceId: id,
+        detail: { from: e.visibility, to, status: effectiveStatus(e, this.clock.now()) },
+      }, tx);
+      return { id, visibility: to, changed: true };
+    });
   }
 
   /** 개표 위원 지정. 순서가 위원 번호가 된다. 다시 지정하면 이미 낸 공개키는 지워진다(번호가 증명의 문맥에 들어가므로). */
@@ -560,7 +588,7 @@ export class ElectionsService {
         options: c.options.map((o) => ({ label: o.label, number: o.number, materials: materialsOf(o.detail) })),
       })),
       opensAt: e.opensAt, closesAt: e.closesAt, boxUrl: this.config.boxPublicUrl, rules: e.rules,
-      turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin,
+      turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin, visibility: e.visibility,
       ballotType: e.ballotType, electorateMode: e.electorateMode,
       electorateTotal: e.electorateMode === "OPEN" ? e.electorateTotal : null, electorateNote: e.electorateMode === "OPEN" ? e.electorateNote : null,
       extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason,
@@ -622,13 +650,13 @@ export class ElectionsService {
     });
   }
 
-  /** 키 방식, 선거 공개키, 마감 공고. 로그인 없이 볼 수 있다: 위원과 참관인이 서버가 사람마다 다른 값을 주지 않는지 견주는 값이다. */
+  /** 키 방식, 선거 공개키, 마감 공고. 공개 범위가 PUBLIC 이면 로그인 없이 볼 수 있다: 위원과 참관인이 서버가 사람마다 다른 값을 주지 않는지 견주는 값이다. */
   async closing(id: string): Promise<ClosingResponse> {
     const e = await this.prisma.election.findUnique({ where: { id } });
     // 초안은 공고한 적이 없다
     if (!e || e.frozenAt === null) throw notFound("선거를 찾을 수 없습니다.");
     const key = await this.keyInfo(e);
-    return { id, status: effectiveStatus(e, this.clock.now()), keyMode: key.keyMode, publicKey: key.publicKey, closing: await this.closingOf(e) };
+    return { id, status: effectiveStatus(e, this.clock.now()), visibility: e.visibility, keyMode: key.keyMode, publicKey: key.publicKey, closing: await this.closingOf(e) };
   }
 
   /** 진행 현황. 표 수와 복호화 제출 여부는 투표함에서 읽는다(읽지 못하면 표 수는 null, 제출 여부는 false). */
@@ -664,7 +692,7 @@ export class ElectionsService {
         options: c.options.map((o) => ({ label: o.label, number: o.number, detail: o.detail })),
       })),
       rules: e.rules, groupVersionId: e.groupVersionId, categoryFilter: e.categoryFilter,
-      turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin, ballotType: e.ballotType,
+      turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin, visibility: e.visibility, ballotType: e.ballotType,
       frozenAt: e.frozenAt, rosterHash: e.rosterHash, electorate, issued,
       electorateMode: e.electorateMode, electorateTotal: e.electorateTotal, electorateNote: e.electorateNote,
       invalid: turnout?.invalid ?? null, valid: turnout?.valid ?? null,

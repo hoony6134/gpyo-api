@@ -60,7 +60,7 @@ npm run typecheck && npm run lint
 
 ```
 prisma/           스키마와 마이그레이션 (감사 로그 수정·삭제를 막는 트리거 포함)
-src/auth          OIDC ID 토큰 검증, 세션 JWT, 문지기(AccessGuard)
+src/auth          OIDC ID 토큰 검증, 세션 JWT, 문지기(AccessGuard: 세션 → 공개 범위 → 권한)
 src/rbac          역할·권한, 조직·권한 부여·감사 로그 조회
 src/rosters       명단 파일 읽기(csv UTF-8/CP949, xls, xlsx)·검증·버전
 src/elections     초안, 개표 위원 키(전원 방식과 문턱 방식의 키 절차), 확정, 투표권 발급, 투표율, 개표 결과, 공표
@@ -85,6 +85,7 @@ api/index.ts      Vercel 함수 진입점
 - 투표율: 갱신 주기가 "마감 후에만"(-1)이면 마감 전에는 `pct`, `quorumMet`, `updatedAt` 이 `null` 입니다. 선거인 30명 미만이고 투표율을 공개하는 선거는 실시간(0)으로 확정할 수 없습니다.
 - 문항 유형은 하나 고르기(`SINGLE`)와 찬반(`YES_NO`)만 됩니다. 기권은 선택지로 넣습니다.
 - 문턱 방식의 개표 위원 키(실험 기능): 선거의 `keyMode`(`ALL` 기본, `THRESHOLD`)와 `keyThreshold`, 키 절차 `GET/POST /elections/:id/keygen`, `POST /elections/:id/keygen/restart`, 마감 공고 `GET /elections/:id/closing`. 키 절차의 기록은 초안 단계에서 이 서비스가 `Election.keygen` 에 받아 두고(위원이 누구이고 몇 번인지 아는 곳이 여기입니다), 확정할 때 끝난 기록을 `ElectionJson.keygen` 으로 투표함에 등록합니다. 기록의 확인은 모두 gpyo-crypto 의 `dkgAccept` 가 하고, 선거 행을 잠근 트랜잭션 안에서 읽고 씁니다. 서버가 할 수 있는 일과 위원이 확인해야 하는 것은 gpyo-crypto 의 PROTOCOL.md 10절에 있습니다.
+- 공개 범위: 선거의 `visibility`(`PUBLIC` 기본, `MEMBERS`, `ELECTORATE`)와 `PUT /elections/:id/visibility`. 선거 하나를 가리키는 모든 경로(`/elections/:id…`)는 문지기(`src/auth/access.guard.ts`)에서 권한보다 먼저 공개 범위(`src/elections/visibility.ts`)를 지납니다. 볼 수 없는 선거는 없는 선거와 똑같은 404 로, 로그인하면 볼 수 있는 선거는 401 로 답합니다. 투표함의 공개 게시판은 이 서비스 밖에 있어 막지 못합니다. 투표함 주소와 선거 정의를 공개 범위 밖의 사람에게 주지 않을 뿐입니다.
 - 연장, 미개표 종결, 이의신청, 다자 승인, 기명투표, 자격 심사, 토큰 재발급은 스키마만 있습니다.
 
 ## 배포 (Vercel)
