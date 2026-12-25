@@ -7,7 +7,7 @@ import { BoxClient } from "../box/box-client.js";
 import { Clock } from "../common/clock.js";
 import { AppConfig } from "../common/config.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../common/errors.js";
-import { PrismaService, type Tx } from "../common/prisma.service.js";
+import { isForeignKeyViolation, PrismaService, type Tx } from "../common/prisma.service.js";
 import { ELECTION_MANAGE_PERMISSIONS } from "../rbac/permissions.js";
 import { grantAllows, RbacService } from "../rbac/rbac.service.js";
 import { contentHash } from "../rosters/roster-parser.js";
@@ -40,6 +40,10 @@ export const electionJsonOf = (e: Pick<Election, "electionJson">): ElectionJson 
   e.electionJson ? orderedElectionJson(e.electionJson as unknown as ElectionJson) : null;
 
 const notDraft = () => conflict("ELECTION_NOT_DRAFT", "확정된 선거는 바꿀 수 없습니다.");
+/** 명단을 확인한 뒤 저장하기 전에 그 명단이 삭제된 경우. 지워진 명단을 가리키는 선거는 만들어지지 않는다. */
+const rosterGone = (e: unknown): never => {
+  throw isForeignKeyViolation(e) ? notFound("명단 버전을 찾을 수 없습니다.") : e;
+};
 
 @Injectable()
 export class ElectionsService {
@@ -116,7 +120,7 @@ export class ElectionsService {
       });
       await this.audit.append({ actorId: user.id, action: "election.create", resourceType: "ELECTION", resourceId: e.id, detail: { orgId: org.id } }, tx);
       return { id: e.id, status: e.status as string };
-    });
+    }).catch(rosterGone);
   }
 
   async patch(user: RequestUser, id: string, body: PatchElectionRequest) {
@@ -151,7 +155,7 @@ export class ElectionsService {
         detail: { fields: Object.keys(body).filter((k) => (body as Record<string, unknown>)[k] !== undefined).sort() },
       }, tx);
       return { id, status: "DRAFT" };
-    });
+    }).catch(rosterGone);
   }
 
   /** 개표 위원 지정. 순서가 위원 번호가 된다. 다시 지정하면 이미 낸 공개키는 지워진다(번호가 증명의 문맥에 들어가므로). */

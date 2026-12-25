@@ -7,8 +7,9 @@ import { CurrentUser, RequirePerm, type RequestUser } from "../auth/decorators.j
 import { sha256Hex } from "../common/canonical.js";
 import { AppConfig } from "../common/config.js";
 import { badRequest, conflict, notFound } from "../common/errors.js";
-import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
+import { isForeignKeyViolation, isUniqueViolation, PrismaService } from "../common/prisma.service.js";
 import { RbacService } from "../rbac/rbac.service.js";
+import { groupName } from "./group-name.js";
 import { contentHash, diffMembers, type Member, type RawRow, rowsFromFile, summaryText, validateRows } from "./roster-parser.js";
 
 export class CreateGroupRequest {
@@ -100,9 +101,10 @@ export class RostersController {
   @ApiOkResponse({ type: GroupDto })
   async createGroup(@CurrentUser() user: RequestUser, @Param("org") orgRef: string, @Body() body: CreateGroupRequest): Promise<GroupDto> {
     const org = await this.rbac.findOrg(orgRef);
+    const name = groupName(body.name);
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const g = await tx.group.create({ data: { orgId: org.id, name: body.name } });
+        const g = await tx.group.create({ data: { orgId: org.id, name } });
         await this.audit.append({ actorId: user.id, action: "group.create", resourceType: "GROUP", resourceId: g.id, detail: { orgId: org.id } }, tx);
         return { id: g.id, orgId: g.orgId, name: g.name, latestVersion: null };
       });
@@ -201,6 +203,8 @@ export class RostersController {
       }, { timeout: 30_000 });
     } catch (e) {
       if (isUniqueViolation(e)) throw conflict("ROSTER_VERSION_CONFLICT", "다른 사람이 같은 명단을 동시에 올렸습니다. 다시 시도해 주세요.");
+      // 올리는 사이에 명단이 삭제되었다
+      if (isForeignKeyViolation(e)) throw notFound("명단을 찾을 수 없습니다.");
       throw e;
     }
   }

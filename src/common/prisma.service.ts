@@ -18,3 +18,7 @@ export class PrismaService extends PrismaClient implements OnModuleDestroy {
 /** 유일 제약 위반 (P2002) 인가 */
 export const isUniqueViolation = (e: unknown): boolean =>
   e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002";
+
+/** 외래 키 위반 (P2003): 가리키던 행이 그 사이에 지워졌다 */
+export const isForeignKeyViolation = (e: unknown): boolean =>
+  e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2003";

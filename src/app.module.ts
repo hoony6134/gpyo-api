@@ -17,10 +17,11 @@ import { OrgQuotaController } from "./rbac/quota.controller.js";
 import { RbacService } from "./rbac/rbac.service.js";
 import { RequestsController } from "./requests/requests.controller.js";
 import { RequestsService } from "./requests/requests.service.js";
+import { GroupAdminController } from "./rosters/group-admin.controller.js";
 import { RostersController } from "./rosters/rosters.controller.js";
 
 @Module({
-  controllers: [AuthController, AdminController, OrgQuotaController, RostersController, VoterController, ElectionAdminController, RequestsController],
+  controllers: [AuthController, AdminController, OrgQuotaController, RostersController, GroupAdminController, VoterController, ElectionAdminController, RequestsController],
   providers: [
     { provide: AppConfig, useFactory: () => loadConfig() },
     { provide: BoxClient, useClass: HttpBoxClient },

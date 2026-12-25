@@ -3,7 +3,8 @@ import type { Response } from "express";
 
 /** 규약의 오류 본문 `{ code, message }` 를 만드는 예외 */
 export class ApiError extends HttpException {
-  constructor(status: number, readonly code: string, message: string) {
+  /** extra 는 본문에 함께 싣는 값이다(예: 삭제를 막는 선거 목록). 개인정보는 넣지 않는다. */
+  constructor(status: number, readonly code: string, message: string, readonly extra?: Record<string, unknown>) {
     super({ code, message }, status);
   }
 }
@@ -35,7 +36,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
     const res = host.switchToHttp().getResponse<Response>();
     if (res.headersSent) return;
     if (err instanceof ApiError) {
-      res.status(err.getStatus()).json({ code: err.code, message: err.message });
+      res.status(err.getStatus()).json({ ...err.extra, code: err.code, message: err.message });
       return;
     }
     if (err instanceof HttpException) {
