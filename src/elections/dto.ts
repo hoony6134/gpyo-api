@@ -1,0 +1,253 @@
+import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
+import { BallotType, TurnoutVisibility } from "@prisma/client";
+import { Type } from "class-transformer";
+import {
+  ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsEnum, IsIn, IsInt, IsISO8601, IsNotEmpty, IsObject, IsOptional, IsString,
+  Matches, Max, MaxLength, Min, ValidateNested,
+} from "class-validator";
+
+export const CONTEST_TYPES = ["SINGLE", "YES_NO"] as const;
+
+export class OptionInput {
+  @ApiProperty({ example: "기호 1 김지스트" })
+  @IsString() @IsNotEmpty() @MaxLength(200)
+  label!: string;
+
+  @ApiPropertyOptional({ description: "기호" })
+  @IsOptional() @IsInt() @Min(0)
+  number?: number;
+
+  @ApiPropertyOptional({ type: Object, description: "소속, 공약 링크 등" })
+  @IsOptional() @IsObject()
+  detail?: Record<string, unknown>;
+}
+
+export class ContestInput {
+  @ApiProperty({ example: "제16대 G하우스장 선거" })
+  @IsString() @IsNotEmpty() @MaxLength(200)
+  title!: string;
+
+  @ApiProperty({ enum: CONTEST_TYPES, description: "SINGLE: 하나 고르기, YES_NO: 찬반. 순위 선택은 아직 지원하지 않는다" })
+  @IsIn(CONTEST_TYPES)
+  type!: (typeof CONTEST_TYPES)[number];
+
+  @ApiPropertyOptional({ type: [OptionInput], description: "기권을 두려면 선택지로 넣는다. YES_NO 에서 생략하면 찬성/반대" })
+  @IsOptional() @IsArray() @ArrayMinSize(2) @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => OptionInput)
+  options?: OptionInput[];
+
+  @ApiPropertyOptional({ type: Object, description: "당선·가결 기준. 예: { kind: \"PLURALITY\" }" })
+  @IsOptional() @IsObject()
+  winRule?: Record<string, unknown>;
+}
+
+export class CreateElectionRequest {
+  @ApiProperty() @IsString() @IsNotEmpty() @MaxLength(200)
+  title!: string;
+
+  @ApiProperty({ format: "date-time" }) @IsISO8601({ strict: true })
+  opensAt!: string;
+
+  @ApiProperty({ format: "date-time" }) @IsISO8601({ strict: true })
+  closesAt!: string;
+
+  @ApiProperty({ type: [ContestInput] })
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(20) @ValidateNested({ each: true }) @Type(() => ContestInput)
+  contests!: ContestInput[];
+
+  @ApiProperty({
+    type: Object,
+    description: "켜고 끄는 조건. 서버가 해석하는 키: revote(boolean), quorum({ enabled, turnoutPct, strict }), allowEarlyClose(boolean). 나머지는 그대로 보관·공개한다.",
+  })
+  @IsObject()
+  rules!: Record<string, unknown>;
+
+  @ApiProperty({ description: "선거인 명부로 쓸 명단 버전의 id" })
+  @IsString() @IsNotEmpty()
+  groupVersionId!: string;
+
+  @ApiPropertyOptional({ example: "G", description: "명단의 분류 열이 이 값인 사람만 선거인으로 삼는다" })
+  @IsOptional() @IsString() @MaxLength(100)
+  categoryFilter?: string;
+
+  @ApiProperty({ enum: TurnoutVisibility }) @IsEnum(TurnoutVisibility)
+  turnoutVisibility!: TurnoutVisibility;
+
+  @ApiProperty({ description: "투표율 갱신 주기(분). 0 = 실시간, -1 = 마감 후에만" })
+  @IsInt() @Min(-1) @Max(1440)
+  turnoutRefreshMin!: number;
+
+  @ApiProperty({ enum: BallotType, description: "v0 에서는 SECRET 만" }) @IsEnum(BallotType)
+  ballotType!: BallotType;
+}
+
+export class PatchElectionRequest {
+  @ApiPropertyOptional() @IsOptional() @IsString() @IsNotEmpty() @MaxLength(200)
+  title?: string;
+
+  @ApiPropertyOptional({ format: "date-time" }) @IsOptional() @IsISO8601({ strict: true })
+  opensAt?: string;
+
+  @ApiPropertyOptional({ format: "date-time" }) @IsOptional() @IsISO8601({ strict: true })
+  closesAt?: string;
+
+  @ApiPropertyOptional({ type: [ContestInput], description: "주면 문항 전체를 바꾼다" })
+  @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(20) @ValidateNested({ each: true }) @Type(() => ContestInput)
+  contests?: ContestInput[];
+
+  @ApiPropertyOptional({ type: Object }) @IsOptional() @IsObject()
+  rules?: Record<string, unknown>;
+
+  @ApiPropertyOptional() @IsOptional() @IsString() @IsNotEmpty()
+  groupVersionId?: string;
+
+  @ApiPropertyOptional({ type: String, nullable: true, description: "null 이면 필터를 지운다" })
+  @IsOptional() @IsString() @MaxLength(100)
+  categoryFilter?: string | null;
+
+  @ApiPropertyOptional({ enum: TurnoutVisibility }) @IsOptional() @IsEnum(TurnoutVisibility)
+  turnoutVisibility?: TurnoutVisibility;
+
+  @ApiPropertyOptional() @IsOptional() @IsInt() @Min(-1) @Max(1440)
+  turnoutRefreshMin?: number;
+
+  @ApiPropertyOptional({ enum: BallotType }) @IsOptional() @IsEnum(BallotType)
+  ballotType?: BallotType;
+}
+
+export class TrusteesRequest {
+  @ApiProperty({ type: [String], description: "개표 위원의 사용자 id. 순서가 위원 번호(0부터)가 된다" })
+  @IsArray() @ArrayMaxSize(20) @ArrayUnique() @IsString({ each: true })
+  userIds!: string[];
+}
+
+const SCALAR = /^[0-9a-f]{64}$/;
+
+export class ProofInput {
+  @ApiProperty() @Matches(SCALAR) c!: string;
+  @ApiProperty() @Matches(SCALAR) z!: string;
+}
+
+export class TrusteeKeyRequest {
+  @ApiProperty({ description: "hᵢ = g^xᵢ (16진 64자)" }) @Matches(SCALAR)
+  h!: string;
+
+  @ApiProperty({ type: ProofInput }) @ValidateNested() @Type(() => ProofInput)
+  pok!: ProofInput;
+}
+
+export class TokenRequest {
+  @ApiProperty({ description: "가린 값 (16진). 발급 키의 법 n 과 같은 길이" })
+  @Matches(/^[0-9a-f]+$/) @MaxLength(2048)
+  blinded!: string;
+}
+
+// ── 응답 ──
+
+export class TokenResponse {
+  @ApiProperty({ description: "가린 값에 대한 서명 (16진)" }) blindSig!: string;
+}
+
+export class ElectionListItem {
+  @ApiProperty() id!: string;
+  @ApiProperty() title!: string;
+  @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED"] }) status!: string;
+  @ApiProperty({ format: "date-time" }) opensAt!: Date;
+  @ApiProperty({ format: "date-time" }) closesAt!: Date;
+  @ApiProperty() eligible!: boolean;
+  @ApiProperty({ type: String, format: "date-time", nullable: true }) tokenIssuedAt!: Date | null;
+}
+
+export class MyTrusteeDto {
+  @ApiProperty({ description: "위원 번호. trusteeKeygen(선거 id, index) 에 쓴다" }) index!: number;
+  @ApiProperty() keySubmitted!: boolean;
+}
+
+export class MeInElection {
+  @ApiProperty() eligible!: boolean;
+  @ApiProperty({ type: String, format: "date-time", nullable: true }) tokenIssuedAt!: Date | null;
+  @ApiProperty({ type: MyTrusteeDto, nullable: true }) trustee!: MyTrusteeDto | null;
+  @ApiProperty({ type: [String], description: "이 선거에 대해 가진 권한" }) permissions!: string[];
+}
+
+export class ElectionDetail {
+  @ApiProperty() id!: string;
+  @ApiProperty() title!: string;
+  @ApiProperty({ type: Object, nullable: true, description: "gpyo-crypto 의 ElectionJson. 확정 전에는 null" }) election!: unknown;
+  @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED"] }) status!: string;
+  @ApiProperty({ format: "date-time" }) opensAt!: Date;
+  @ApiProperty({ format: "date-time" }) closesAt!: Date;
+  @ApiProperty({ description: "투표함(gpyo-box) 주소" }) boxUrl!: string;
+  @ApiProperty({ type: Object }) rules!: unknown;
+  @ApiProperty({ enum: TurnoutVisibility }) turnoutVisibility!: TurnoutVisibility;
+  @ApiProperty() turnoutRefreshMin!: number;
+  @ApiProperty({ type: MeInElection }) me!: MeInElection;
+}
+
+export class TurnoutResponse {
+  @ApiPropertyOptional({ description: "선거인 수. 30명 미만이면 빠진다" }) electorate?: number;
+  @ApiPropertyOptional({ description: "투표권을 받은 사람 수. 30명 미만이면 빠진다" }) voted?: number;
+  @ApiProperty({ type: Number, nullable: true, description: "투표율(%). '마감 후에만' 설정이면 마감 전에는 null" }) pct!: number | null;
+  @ApiProperty({ type: Number, nullable: true }) quorumPct!: number | null;
+  @ApiProperty({ type: Boolean, nullable: true }) quorumMet!: boolean | null;
+  @ApiProperty() status!: string;
+  @ApiProperty({ format: "date-time" }) closesAt!: Date;
+  @ApiProperty({ type: String, format: "date-time", nullable: true, description: "값을 계산한 시각" }) updatedAt!: Date | null;
+}
+
+export class OptionDto {
+  @ApiProperty() label!: string;
+  @ApiProperty({ type: Number, nullable: true }) number!: number | null;
+  @ApiProperty({ type: Object, nullable: true }) detail!: unknown;
+}
+
+export class ContestDto {
+  @ApiProperty() title!: string;
+  @ApiProperty() type!: string;
+  @ApiProperty({ type: Object, nullable: true }) winRule!: unknown;
+  @ApiProperty({ type: [OptionDto] }) options!: OptionDto[];
+}
+
+export class TrusteeStatusDto {
+  @ApiProperty() index!: number;
+  @ApiProperty() userId!: string;
+  @ApiProperty() name!: string;
+  @ApiProperty() keySubmitted!: boolean;
+}
+
+export class ElectionAdminView {
+  @ApiProperty() id!: string;
+  @ApiProperty() orgId!: string;
+  @ApiProperty() title!: string;
+  @ApiProperty() status!: string;
+  @ApiProperty({ format: "date-time" }) opensAt!: Date;
+  @ApiProperty({ format: "date-time" }) closesAt!: Date;
+  @ApiProperty({ type: [ContestDto] }) contests!: ContestDto[];
+  @ApiProperty({ type: Object }) rules!: unknown;
+  @ApiProperty({ type: String, nullable: true }) groupVersionId!: string | null;
+  @ApiProperty({ type: String, nullable: true }) categoryFilter!: string | null;
+  @ApiProperty({ enum: TurnoutVisibility }) turnoutVisibility!: TurnoutVisibility;
+  @ApiProperty() turnoutRefreshMin!: number;
+  @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
+  @ApiProperty({ type: String, format: "date-time", nullable: true }) frozenAt!: Date | null;
+  @ApiProperty({ type: String, nullable: true }) rosterHash!: string | null;
+  @ApiProperty({ type: Number, nullable: true, description: "선거인 수. 확정 전에는 null" }) electorate!: number | null;
+  @ApiProperty({ type: Number, nullable: true, description: "투표권 발급 수" }) issued!: number | null;
+  @ApiProperty({ type: Number, nullable: true, description: "투표함의 게시판 기록 수. 투표함에서 읽지 못하면 null" }) boxBallots!: number | null;
+  @ApiProperty({ type: String, nullable: true, description: "투표함이 알려 준 상태. TALLIED 면 위원 전원이 복호화를 냈다는 뜻" }) boxStatus!: string | null;
+  @ApiProperty({ type: [TrusteeStatusDto] }) trustees!: TrusteeStatusDto[];
+}
+
+export class ResultResponse {
+  @ApiProperty({ type: "array", items: { type: "array", items: { type: "number" } }, description: "[문항][선택지] 득표" }) counts!: number[][];
+  @ApiProperty({ type: Object }) outcome!: unknown;
+  @ApiProperty() electorate!: number;
+  @ApiProperty() issued!: number;
+  @ApiProperty() ballots!: number;
+  @ApiProperty() boardHeadHash!: string;
+  @ApiPropertyOptional({ type: String, format: "date-time", nullable: true }) publishedAt?: Date | null;
+}
+
+export class IdResponse {
+  @ApiProperty() id!: string;
+  @ApiProperty() status!: string;
+}
