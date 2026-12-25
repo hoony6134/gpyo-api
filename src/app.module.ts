@@ -18,9 +18,11 @@ import { RbacService } from "./rbac/rbac.service.js";
 import { RequestsController } from "./requests/requests.controller.js";
 import { RequestsService } from "./requests/requests.service.js";
 import { RostersController } from "./rosters/rosters.controller.js";
+import { VaultController } from "./vault/vault.controller.js";
+import { VaultService } from "./vault/vault.service.js";
 
 @Module({
-  controllers: [AuthController, AdminController, OrgQuotaController, RostersController, VoterController, ElectionAdminController, RequestsController],
+  controllers: [AuthController, AdminController, OrgQuotaController, RostersController, VoterController, ElectionAdminController, RequestsController, VaultController],
   providers: [
     { provide: AppConfig, useFactory: () => loadConfig() },
     { provide: BoxClient, useClass: HttpBoxClient },
@@ -34,6 +36,7 @@ import { RostersController } from "./rosters/rosters.controller.js";
     VotingService,
     TallyService,
     RequestsService,
+    VaultService,
   ],
 })
 export class AppModule {}
