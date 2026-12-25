@@ -155,6 +155,8 @@ export class ElectionListItem {
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
   @ApiProperty() eligible!: boolean;
   @ApiProperty({ type: String, format: "date-time", nullable: true }) tokenIssuedAt!: Date | null;
+  @ApiProperty({ description: "내가 이 선거의 개표 위원인지" }) trustee!: boolean;
+  @ApiProperty({ description: "내가 이 선거의 관리 권한(진행 현황 조회 등)을 가졌는지" }) canManage!: boolean;
 }
 
 export class MyTrusteeDto {

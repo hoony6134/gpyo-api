@@ -295,13 +295,20 @@ export class ElectionsService {
     const now = this.clock.now();
     const or: Prisma.ElectionWhereInput[] = [{ trustees: { some: { userId: user.id } } }];
     if (user.studentId) or.push({ electorate: { some: { studentId: user.studentId, ineligibleAt: null } } });
+    // 관리 권한이 걸린 범위. canManage 는 이 범위에 드는지로 정한다.
+    let managesAll = false;
+    const managed = { orgs: new Set<string>(), events: new Set<string>(), elections: new Set<string>() };
     for (const g of await this.rbac.activeGrants(user.id)) {
       if (!ELECTION_MANAGE_PERMISSIONS.some((p) => grantAllows(g, p))) continue;
-      if (g.resourceType === "SYSTEM") or.push({});
-      else if (g.resourceType === "ORGANIZATION" && g.resourceId) or.push({ orgId: g.resourceId });
-      else if (g.resourceType === "ELECTION_EVENT" && g.resourceId) or.push({ eventId: g.resourceId });
-      else if (g.resourceType === "ELECTION" && g.resourceId) or.push({ id: g.resourceId });
+      if (g.resourceType === "SYSTEM") managesAll = true;
+      else if (g.resourceType === "ORGANIZATION" && g.resourceId) managed.orgs.add(g.resourceId);
+      else if (g.resourceType === "ELECTION_EVENT" && g.resourceId) managed.events.add(g.resourceId);
+      else if (g.resourceType === "ELECTION" && g.resourceId) managed.elections.add(g.resourceId);
     }
+    if (managesAll) or.push({});
+    if (managed.orgs.size) or.push({ orgId: { in: [...managed.orgs] } });
+    if (managed.events.size) or.push({ eventId: { in: [...managed.events] } });
+    if (managed.elections.size) or.push({ id: { in: [...managed.elections] } });
     const elections = await this.prisma.election.findMany({
       where: { OR: or },
       orderBy: { opensAt: "desc" },
@@ -310,6 +317,8 @@ export class ElectionsService {
     return elections.map((e) => ({
       id: e.id, title: e.title, status: effectiveStatus(e, now), opensAt: e.opensAt, closesAt: e.closesAt,
       eligible: e.electorate.length > 0, tokenIssuedAt: e.electorate[0]?.tokenIssuedAt ?? null,
+      trustee: e.trustees.length > 0,
+      canManage: managesAll || managed.orgs.has(e.orgId) || (!!e.eventId && managed.events.has(e.eventId)) || managed.elections.has(e.id),
     }));
   }
 

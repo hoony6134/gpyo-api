@@ -144,10 +144,19 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
       { id: mine.body[0].id, status: mine.body[0].status, eligible: mine.body[0].eligible, tokenIssuedAt: mine.body[0].tokenIssuedAt },
       { id: d.electionId, status: "FROZEN", eligible: true, tokenIssuedAt: null },
     );
+    assert.deepEqual({ trustee: mine.body[0].trustee, canManage: mine.body[0].canManage }, { trustee: false, canManage: false });
     assert.deepEqual((await ctx.call("GET", "/elections", { token: voters[8].token })).body, []);
     const adminList = await ctx.call("GET", "/elections", { token: org.orgAdmin.token });
     assert.equal(adminList.body.length, 1);
     assert.equal(adminList.body[0].eligible, false);
+    assert.deepEqual({ trustee: adminList.body[0].trustee, canManage: adminList.body[0].canManage }, { trustee: false, canManage: true });
+    // 개표 위원: 목록에 보이지만 관리 권한은 없고, 진행 현황은 볼 수 없다
+    const trusteeList = await ctx.call("GET", "/elections", { token: d.trustees[0].token });
+    assert.deepEqual(
+      trusteeList.body.map((e: { id: string; eligible: boolean; trustee: boolean; canManage: boolean }) => [e.id, e.eligible, e.trustee, e.canManage]),
+      [[d.electionId, false, true, false]],
+    );
+    assert.equal((await ctx.call("GET", `${E()}/admin`, { token: d.trustees[0].token })).status, 403);
 
     const detail = await ctx.call("GET", E(), { token: voters[0].token });
     assert.equal(detail.status, 200);
