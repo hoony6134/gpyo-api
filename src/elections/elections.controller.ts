@@ -5,7 +5,7 @@ import { CurrentUser, Public, RequirePerm, type RequestUser } from "../auth/deco
 import {
   ClosingResponse, CreateElectionRequest, ElectionAdminView, ElectionDeleteResponse, ElectionDetail, ElectionListItem, IdResponse, MyOpenBallot, OpenBallotBody, OpenBallotList,
   PatchElectionRequest, ReleaseResponse, ResultResponse, TallyResponse, TieBreakRequest, TokenRequest, TokenResponse, TrusteeKeyRequest, TrusteesRequest,
-  TrusteesResponse, TurnoutResponse, KeygenPostRequest, KeygenView,
+  TrusteesResponse, TurnoutResponse, KeygenPostRequest, KeygenView, VisibilityRequest, VisibilityResponse,
 } from "./dto.js";
 import { ElectionsService } from "./elections.service.js";
 import { KeygenService } from "./keygen.service.js";
@@ -57,7 +57,7 @@ export class VoterController {
     return this.voting.myOpenBallot(user, id);
   }
 
-  /** 투표율. 공개 범위가 PUBLIC 이면 로그인 없이 볼 수 있다. */
+  /** 투표율. 선거의 공개 범위와 투표율의 공개 범위가 모두 PUBLIC 이면 로그인 없이 볼 수 있다. */
   @Public()
   @Get("elections/:id/turnout")
   @ApiOkResponse({ type: TurnoutResponse })
@@ -66,7 +66,7 @@ export class VoterController {
   }
 
   /**
-   * 마감 공고: 투표가 끝난 게시판의 기록 수와 마지막 체인 해시. 로그인 없이 볼 수 있다.
+   * 마감 공고: 투표가 끝난 게시판의 기록 수와 마지막 체인 해시. 공개 범위가 PUBLIC 이면 로그인 없이 볼 수 있다.
    * 개표 위원은 복호화하기 전에 화면에 보이는 값이 이 공고, 그리고 다른 위원이 본 값과 같은지 견준다.
    */
   @Public()
@@ -76,7 +76,7 @@ export class VoterController {
     return this.elections.closing(id);
   }
 
-  /** 공표된 결과, 또는 미개표 종결·취소·무효 처리의 공고. 로그인 없이 볼 수 있다. */
+  /** 공표된 결과, 또는 미개표 종결·취소·무효 처리의 공고. 공개 범위가 PUBLIC 이면 로그인 없이 볼 수 있다. */
   @Public()
   @Get("elections/:id/result")
   @ApiOkResponse({ type: ResultResponse })
@@ -103,6 +103,17 @@ export class ElectionAdminController {
   @ApiOkResponse({ type: IdResponse })
   patch(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: PatchElectionRequest): Promise<IdResponse> {
     return this.elections.patch(user, id, body);
+  }
+
+  /**
+   * 공개 범위 변경. 초안이 아니어도 된다. 결과를 공표했거나 끝난 선거는 넓히는 것만 되고, 좁히려 하면 409 VISIBILITY_NARROW_AFTER_END.
+   * 바꿀 때마다 감사 기록(election.visibility)에 앞뒤 값이 남는다.
+   */
+  @Put("elections/:id/visibility")
+  @RequirePerm("election.edit", "ELECTION", "id")
+  @ApiOkResponse({ type: VisibilityResponse })
+  visibility(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: VisibilityRequest): Promise<VisibilityResponse> {
+    return this.elections.setVisibility(user, id, body.visibility);
   }
 
   /**

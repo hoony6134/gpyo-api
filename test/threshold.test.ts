@@ -389,7 +389,7 @@ describe("문턱 방식의 개표 위원 키", () => {
     it("마감 공고: 끝난 뒤의 기록 수와 체인 해시를 한 번 적어 두고 누구에게나 보여 준다", async () => {
       const { d, election } = await closed();
       const before = await ctx.call("GET", `${E(d)}/closing`);
-      assert.deepEqual(before.body, { id: d.electionId, status: "OPEN", keyMode: { mode: "THRESHOLD", threshold: 2, trustees: 3 }, publicKey: electionPublicKey(election), closing: null });
+      assert.deepEqual(before.body, { id: d.electionId, status: "OPEN", visibility: "PUBLIC", keyMode: { mode: "THRESHOLD", threshold: 2, trustees: 3 }, publicKey: electionPublicKey(election), closing: null });
       assert.equal((await close(d)).status, 200);
       const board = ctx.box.boards.get(d.electionId)!;
       const head = board.entries.at(-1)!.chainHash;

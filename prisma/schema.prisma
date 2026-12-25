@@ -219,6 +219,13 @@ enum TurnoutVisibility {
   PUBLIC // 로그인 없이 누구나
 }
 
+/// 선거의 공고, 투표율, 마감 공고, 결과를 누가 볼 수 있는가 (투표율은 turnoutVisibility 도 함께 따른다)
+enum ElectionVisibility {
+  PUBLIC // 주소를 아는 누구나. 로그인 없이 본다
+  MEMBERS // 로그인한 사용자
+  ELECTORATE // 이 선거의 선거인, 개표 위원, 관리·참관·감사 권한이 있는 사람만. 그 밖의 사람에게는 없는 선거처럼 답한다
+}
+
 /// 누가 투표할 수 있는가
 enum ElectorateMode {
   ROSTER // 선거인 명부에 있는 사람
@@ -246,6 +253,8 @@ model Election {
   voterListVisibility VoterListVisibility @default(ADMIN_ONLY)
   turnoutVisibility   TurnoutVisibility   @default(NONE)
   turnoutRefreshMin   Int                 @default(10) // 0 = 실시간, -1 = 마감 후에만
+  /// 공개 범위. 결과를 공표하거나 선거가 끝나기 전까지 바꿀 수 있고, 그 뒤에는 넓히는 것만 된다
+  visibility          ElectionVisibility  @default(PUBLIC)
 
   /// 켜고 끌 수 있는 조건 전부. 확정(FROZEN) 후에는 바꿀 수 없고 공고에 그대로 공개한다.
   /// 예: { quorum: {enabled, turnoutPct: 33}, onShortfall: "COMMITTEE", extension: {enabled, max: 1},

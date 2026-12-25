@@ -17,6 +17,7 @@ import { KeygenService } from "./elections/keygen.service.js";
 import { LifecycleService } from "./elections/lifecycle.service.js";
 import { ParticipantsController } from "./elections/participants.controller.js";
 import { ParticipantsService } from "./elections/participants.service.js";
+import { VisibilityService } from "./elections/visibility.js";
 import { TallyService } from "./elections/tally.service.js";
 import { VotingService } from "./elections/voting.service.js";
 import { AdminController } from "./rbac/admin.controller.js";
@@ -40,6 +41,7 @@ import { VaultService } from "./vault/vault.service.js";
     AuditService,
     AuthService,
     RbacService,
+    VisibilityService,
     KeygenService,
     ElectionsService,
     VotingService,

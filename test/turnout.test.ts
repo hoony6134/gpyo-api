@@ -57,7 +57,7 @@ describe("투표율 페이지", () => {
     const { path, election, d } = await open({ count: 40, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 10, rules: { quorum: { enabled: true, turnoutPct: 5 } } });
     const first = await ctx.call("GET", path);
     assert.equal(first.status, 200);
-    assert.deepEqual(Object.keys(first.body).sort(), ["closesAt", "electorate", "pct", "quorumMet", "quorumPct", "status", "updatedAt", "voted"]);
+    assert.deepEqual(Object.keys(first.body).sort(), ["closesAt", "electorate", "pct", "quorumMet", "quorumPct", "status", "turnoutVisibility", "updatedAt", "visibility", "voted"]);
     assert.deepEqual(
       { electorate: first.body.electorate, voted: first.body.voted, pct: first.body.pct, quorumPct: first.body.quorumPct, quorumMet: first.body.quorumMet },
       { electorate: 40, voted: 0, pct: 0, quorumPct: 5, quorumMet: false },

@@ -176,7 +176,7 @@ export class VotingService {
   }
 
   /**
-   * 투표율. 공개 범위: NONE → 404, ELECTORATE → 로그인한 선거인만, PUBLIC → 누구나.
+   * 투표율. 선거의 공개 범위(visibility)를 지난 사람에게, 투표율의 공개 범위를 한 번 더 적용한다: NONE → 404, ELECTORATE → 로그인한 선거인만, PUBLIC → 누구나.
    * 값은 TurnoutSnapshot 에 두고 turnoutRefreshMin 분이 지나야 다시 계산한다(0 = 매번, -1 = 마감 후에만).
    * 마감 뒤에는 한 번 더 계산해 최종값으로 굳힌다. 선거인이 30명 미만이면 인원수를 빼고 비율만 준다.
    */
@@ -237,6 +237,8 @@ export class VotingService {
       quorumPct: q.quorumPct,
       quorumMet: q.quorumMet,
       status,
+      visibility: e.visibility,
+      turnoutVisibility: e.turnoutVisibility,
       closesAt: e.closesAt,
       ...(extensions > 0 ? { extensions } : {}),
       ...(milestones.length > 0 ? { milestones } : {}),
