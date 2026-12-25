@@ -24,7 +24,7 @@ describe("권한 (RBAC)", () => {
   it("권한이 없는 사용자의 관리 요청은 403 이고 거부 사실이 감사 로그에 남는다", async () => {
     const u = await ctx.login(sid(1));
     const cases: [string, string, unknown, string][] = [
-      ["POST", "/orgs", { slug: "mine", name: "내 조직" }, "org.create.denied"],
+      ["POST", `/orgs/${org.orgId}/verify`, undefined, "org.verify.denied"],
       ["POST", `/orgs/${org.orgId}/groups`, { name: "명단" }, "group.manage.denied"],
       ["POST", `/orgs/${org.orgId}/elections`, {}, "election.create.denied"],
       ["GET", "/audit", undefined, "audit.view.denied"],

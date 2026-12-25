@@ -43,10 +43,15 @@ model Organization {
   slug      String   @unique
   name      String
   createdAt DateTime @default(now())
+  createdById String? // 만든 사람. 한 사람이 만들 수 있는 단체 수를 셀 때 쓴다
+  verifiedAt  DateTime? // 시스템 관리자가 "확인된 단체"로 표시한 시각
+  verifiedById String?
 
   groups    Group[]
   events    ElectionEvent[]
   elections Election[]
+
+  @@index([createdById])
 }
 
 enum Role {

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { Body, Controller, Delete, Get, HttpCode, Param, Post, Query } from "@nestjs/common";
 import { ApiBearerAuth, ApiOkResponse, ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
 import { Prisma, ResourceType, Role } from "@prisma/client";
@@ -11,13 +12,17 @@ import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
 import { isPermission, ROLE_PERMISSIONS } from "./permissions.js";
 import { RbacService } from "./rbac.service.js";
 
-export class CreateOrgRequest {
-  @ApiProperty({ example: "house", description: "주소에 쓰는 짧은 이름 (영문 소문자·숫자·-)" })
-  @Matches(/^[a-z0-9][a-z0-9-]{1,39}$/)
-  slug!: string;
+/** 한 사람이 만들 수 있는 단체 수. 시스템 관리자는 세지 않는다. */
+export const MAX_ORGS_PER_USER = 5;
+const ORG_LOCK_KEY = 7_496_002; // pg_advisory_xact_lock(키, 사용자 해시): 같은 사람의 단체 만들기를 한 줄로 세운다
 
-  @ApiProperty({ example: "하우스연합회" })
-  @IsString() @IsNotEmpty() @MaxLength(100)
+export class CreateOrgRequest {
+  @ApiPropertyOptional({ example: "house", description: "주소에 쓰는 짧은 이름 (영문 소문자·숫자·-). 보내지 않으면 서버가 정한다" })
+  @IsOptional() @Matches(/^[a-z0-9][a-z0-9-]{1,39}$/)
+  slug?: string;
+
+  @ApiProperty({ example: "하우스연합회", description: "앞뒤 공백을 뺀 2~40자" })
+  @IsString() @IsNotEmpty() @MaxLength(200)
   name!: string;
 }
 
@@ -25,7 +30,12 @@ export class OrgDto {
   @ApiProperty() id!: string;
   @ApiProperty() slug!: string;
   @ApiProperty() name!: string;
+  @ApiProperty({ description: "시스템 관리자가 확인한 단체인지" }) verified!: boolean;
 }
+
+const orgDto = (o: { id: string; slug: string; name: string; verifiedAt: Date | null }): OrgDto => ({
+  id: o.id, slug: o.slug, name: o.name, verified: o.verifiedAt !== null,
+});
 
 export class CreateGrantRequest {
   @ApiProperty() @IsString() @IsNotEmpty()
@@ -91,19 +101,54 @@ export class AdminController {
 
   // ── 조직 ──
 
+  /**
+   * 로그인한 사람은 누구나 단체를 만들 수 있고, 만든 사람이 그 단체의 관리자(ORG_ADMIN)가 된다.
+   * 한 사람이 만들 수 있는 단체는 MAX_ORGS_PER_USER 개까지다.
+   * 시스템 관리자는 수에 제한이 없고 관리자 권한도 자동으로 받지 않는다(명단·선거를 보지 않는다는 원칙). 필요하면 POST /grants 로 따로 준다.
+   */
   @Post("orgs")
-  @RequirePerm("org.create", "SYSTEM")
   @ApiOkResponse({ type: OrgDto })
   async createOrg(@CurrentUser() user: RequestUser, @Body() body: CreateOrgRequest): Promise<OrgDto> {
-    try {
-      return await this.prisma.$transaction(async (tx) => {
-        const org = await tx.organization.create({ data: { slug: body.slug, name: body.name } });
-        await this.audit.append({ actorId: user.id, action: "org.create", resourceType: "ORGANIZATION", resourceId: org.id, detail: { slug: org.slug } }, tx);
-        return { id: org.id, slug: org.slug, name: org.name };
-      });
-    } catch (e) {
-      if (isUniqueViolation(e)) throw conflict("ORG_EXISTS", "같은 slug 의 조직이 이미 있습니다.");
-      throw e;
+    const name = body.name.trim().replace(/\s+/g, " ");
+    const length = [...name].length;
+    if (length < 2 || length > 40) throw badRequest("단체 이름은 2자 이상 40자 이하로 적어 주세요.", "ORG_NAME_INVALID");
+    const sysadmin = await this.rbac.can(user.id, "org.create", { type: "SYSTEM", id: null });
+
+    // slug 를 서버가 정할 때는 겹치면 다시 뽑는다
+    for (let attempt = 0; ; attempt++) {
+      const slug = body.slug ?? `org-${randomBytes(5).toString("hex")}`;
+      try {
+        const created = await this.prisma.$transaction(async (tx) => {
+          if (!sysadmin) {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ORG_LOCK_KEY}::int, hashtext(${user.id}))`;
+            if ((await tx.organization.count({ where: { createdById: user.id } })) >= MAX_ORGS_PER_USER) return null;
+          }
+          const org = await tx.organization.create({ data: { slug, name, createdById: user.id } });
+          const grant = sysadmin ? null : await tx.grant.create({
+            data: { userId: user.id, role: "ORG_ADMIN", resourceType: "ORGANIZATION", resourceId: org.id, note: "org.create", grantedById: user.id },
+          });
+          await this.audit.append({
+            actorId: user.id, action: "org.create", resourceType: "ORGANIZATION", resourceId: org.id,
+            detail: { slug: org.slug, grantId: grant?.id ?? null },
+          }, tx);
+          if (grant) {
+            await this.audit.append({
+              actorId: user.id, action: "grant.create", resourceType: "ORGANIZATION", resourceId: org.id,
+              detail: { grantId: grant.id, userId: user.id, role: grant.role, permission: null, expiresAt: null, reason: "org.create" },
+            }, tx);
+          }
+          return org;
+        });
+        if (!created) {
+          await this.audit.append({ actorId: user.id, action: "org.create.denied", resourceType: "SYSTEM", detail: { reason: "LIMIT" } });
+          throw forbidden(`한 사람이 만들 수 있는 단체는 ${MAX_ORGS_PER_USER}개까지예요.`, "ORG_LIMIT");
+        }
+        return orgDto(created);
+      } catch (e) {
+        if (!isUniqueViolation(e)) throw e;
+        if (body.slug) throw conflict("ORG_EXISTS", "이미 쓰고 있는 주소 이름이에요. 다른 이름을 골라 주세요.");
+        if (attempt >= 4) throw conflict("ORG_EXISTS", "단체를 만들지 못했어요. 잠시 뒤에 다시 시도해 주세요.");
+      }
     }
   }
 
@@ -111,7 +156,35 @@ export class AdminController {
   @ApiOkResponse({ type: [OrgDto] })
   async listOrgs(): Promise<OrgDto[]> {
     const orgs = await this.prisma.organization.findMany({ orderBy: { createdAt: "asc" } });
-    return orgs.map((o) => ({ id: o.id, slug: o.slug, name: o.name }));
+    return orgs.map(orgDto);
+  }
+
+  /** "확인된 단체" 표시. 시스템 관리자만. 이미 표시돼 있으면 그대로 돌려준다. */
+  @Post("orgs/:org/verify")
+  @HttpCode(200)
+  @RequirePerm("org.verify", "SYSTEM")
+  @ApiOkResponse({ type: OrgDto })
+  async verifyOrg(@CurrentUser() user: RequestUser, @Param("org") orgRef: string): Promise<OrgDto> {
+    const org = await this.rbac.findOrg(orgRef);
+    if (org.verifiedAt) return orgDto(org);
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.organization.update({ where: { id: org.id }, data: { verifiedAt: this.clock.now(), verifiedById: user.id } });
+      await this.audit.append({ actorId: user.id, action: "org.verify", resourceType: "ORGANIZATION", resourceId: org.id, detail: { slug: org.slug } }, tx);
+      return orgDto(updated);
+    });
+  }
+
+  @Delete("orgs/:org/verify")
+  @RequirePerm("org.verify", "SYSTEM")
+  @ApiOkResponse({ type: OrgDto })
+  async unverifyOrg(@CurrentUser() user: RequestUser, @Param("org") orgRef: string): Promise<OrgDto> {
+    const org = await this.rbac.findOrg(orgRef);
+    if (!org.verifiedAt) return orgDto(org);
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.organization.update({ where: { id: org.id }, data: { verifiedAt: null, verifiedById: null } });
+      await this.audit.append({ actorId: user.id, action: "org.unverify", resourceType: "ORGANIZATION", resourceId: org.id, detail: { slug: org.slug } }, tx);
+      return orgDto(updated);
+    });
   }
 
   // ── 사용자 찾기 (권한 부여·개표 위원 지정용) ──

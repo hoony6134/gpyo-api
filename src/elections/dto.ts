@@ -154,9 +154,15 @@ export class TokenResponse {
   @ApiProperty({ description: "가린 값에 대한 서명 (16진)" }) blindSig!: string;
 }
 
+export class ElectionOrgDto {
+  @ApiProperty() name!: string;
+  @ApiProperty({ description: "시스템 관리자가 확인한 단체인지" }) verified!: boolean;
+}
+
 export class ElectionListItem {
   @ApiProperty() id!: string;
   @ApiProperty() title!: string;
+  @ApiProperty({ type: ElectionOrgDto, description: "선거를 연 단체" }) org!: ElectionOrgDto;
   @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED"] }) status!: string;
   @ApiProperty({ format: "date-time" }) opensAt!: Date;
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
@@ -199,6 +205,7 @@ export class VoterContestDto {
 export class ElectionDetail {
   @ApiProperty() id!: string;
   @ApiProperty() title!: string;
+  @ApiProperty({ type: ElectionOrgDto, description: "선거를 연 단체" }) org!: ElectionOrgDto;
   @ApiProperty({ type: Object, nullable: true, description: "gpyo-crypto 의 ElectionJson. 확정 전에는 null" }) election!: unknown;
   @ApiProperty({ type: [VoterContestDto], description: "문항과 선택지, 선택지별 참고 자료. 초안에서도 온다" }) contests!: VoterContestDto[];
   @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED"] }) status!: string;

@@ -317,10 +317,12 @@ export class ElectionsService {
       include: {
         electorate: { where: { studentId: user.studentId ?? "", ineligibleAt: null }, select: { tokenIssuedAt: true } },
         trustees: { where: { userId: user.id }, select: { id: true } },
+        org: { select: { name: true, verifiedAt: true } },
       },
     });
     return elections.map((e) => ({
       id: e.id, title: e.title, status: effectiveStatus(e, now), opensAt: e.opensAt, closesAt: e.closesAt,
+      org: { name: e.org.name, verified: e.org.verifiedAt !== null },
       eligible: e.electorate.length > 0, tokenIssuedAt: e.electorate[0]?.tokenIssuedAt ?? null,
       trustee: e.trustees.length > 0,
       canManage: managesAll || managed.orgs.has(e.orgId) || (!!e.eventId && managed.events.has(e.eventId)) || managed.elections.has(e.id),
@@ -330,7 +332,10 @@ export class ElectionsService {
   async detail(user: RequestUser, id: string): Promise<ElectionDetail> {
     const e = await this.prisma.election.findUnique({
       where: { id },
-      include: { contests: { orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } } },
+      include: {
+        contests: { orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } },
+        org: { select: { name: true, verifiedAt: true } },
+      },
     });
     if (!e) throw notFound("선거를 찾을 수 없습니다.");
     const [entry, trustee, perms] = await Promise.all([
@@ -346,6 +351,7 @@ export class ElectionsService {
     }
     return {
       id: e.id, title: e.title, election: electionJsonOf(e), status: effectiveStatus(e, this.clock.now()),
+      org: { name: e.org.name, verified: e.org.verifiedAt !== null },
       // 선택지의 순서는 ElectionJson.contests[].options 와 같다. 참고 자료는 여기에만 있고 선거 정의에는 들어가지 않는다.
       contests: e.contests.map((c) => ({
         title: c.title, type: c.type,
