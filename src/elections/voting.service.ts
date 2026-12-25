@@ -1,0 +1,136 @@
+import { Injectable } from "@nestjs/common";
+import { token as blindToken } from "gpyo-crypto";
+import { AuditService } from "../audit/audit.service.js";
+import type { RequestUser } from "../auth/decorators.js";
+import { Clock } from "../common/clock.js";
+import { AppConfig } from "../common/config.js";
+import { badRequest, conflict, forbidden, notFound, unauthorized } from "../common/errors.js";
+import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
+import type { TurnoutResponse } from "./dto.js";
+import { electionJsonOf, SMALL_ELECTORATE } from "./elections.service.js";
+import { openIssuerSecret } from "./issuer-key.js";
+import { effectiveStatus, pct, quorumOf, type Rules } from "./status.js";
+
+@Injectable()
+export class VotingService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly clock: Clock,
+    private readonly config: AppConfig,
+    private readonly audit: AuditService,
+  ) {}
+
+  /**
+   * 투표권 발급. 선거인이고, 투표 중이고, 아직 받지 않았을 때만 가린 값에 서명한다.
+   *
+   * - "아직 받지 않았다"의 확인과 발급 시각 기록은 조건부 UPDATE 한 번으로 한다(tokenIssuedAt IS NULL 인 행만 바뀐다).
+   *   동시에 여러 요청이 와도 한 요청만 행을 바꾸고 나머지는 409 를 받는다.
+   * - 가린 값과 서명은 어디에도 저장하지 않고 로그에도 남기지 않는다. 응답을 받지 못하면 재발급 절차(다음 단계)로만 다시 받을 수 있다.
+   * - 감사 로그에는 "이 선거에서 발급이 한 건 있었다"만 남긴다. 누가 받았는지는 선거인 명부의 tokenIssuedAt 에만 있다.
+   */
+  async issueToken(user: RequestUser, electionId: string, blindedHex: string): Promise<{ blindSig: string }> {
+    const e = await this.prisma.election.findUnique({ where: { id: electionId } });
+    if (!e) throw notFound("선거를 찾을 수 없습니다.");
+    const deny = (reason: string, withActor: boolean) =>
+      this.audit.append({ actorId: withActor ? user.id : null, action: "token.issue.denied", resourceType: "ELECTION", resourceId: electionId, detail: { reason } });
+
+    const entry = user.studentId
+      ? await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId: user.studentId } } })
+      : null;
+    if (!entry || entry.ineligibleAt) {
+      await deny("NOT_ELIGIBLE", true);
+      throw forbidden("이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
+    }
+    const now = this.clock.now();
+    if (effectiveStatus(e, now) !== "OPEN") {
+      await deny("NOT_OPEN", false);
+      throw conflict("ELECTION_NOT_OPEN", "지금은 투표 시간이 아닙니다.");
+    }
+    const pub = electionJsonOf(e)!.issuerKey;
+    const n = BigInt("0x" + pub.n);
+    const len = Math.ceil(n.toString(2).length / 8);
+    if (blindedHex.length !== len * 2) throw badRequest("가린 값의 길이가 발급 키와 맞지 않습니다.", "INVALID_BLINDED");
+    const blinded = Uint8Array.from(Buffer.from(blindedHex, "hex"));
+
+    const blindSig = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.electorateEntry.updateMany({
+        where: { id: entry.id, tokenIssuedAt: null, ineligibleAt: null },
+        data: { tokenIssuedAt: now, userId: user.id },
+      });
+      if (claimed.count !== 1) return null;
+      const key = await tx.issuerKey.findUniqueOrThrow({ where: { electionId } });
+      const d = openIssuerSecret(this.config.issuerKek, electionId, key.enc);
+      let sig: Uint8Array;
+      try {
+        sig = blindToken.blindSign({ n, e: BigInt("0x" + pub.e), d }, blinded);
+      } catch {
+        // 예외가 나가면 트랜잭션이 취소되어 발급 기록도 남지 않는다
+        throw badRequest("가린 값이 올바르지 않습니다.", "INVALID_BLINDED");
+      }
+      await this.audit.append({ actorId: null, action: "token.issue", resourceType: "ELECTION", resourceId: electionId }, tx);
+      return Buffer.from(sig).toString("hex");
+    });
+    if (blindSig === null) {
+      await deny("ALREADY_ISSUED", false);
+      throw conflict("TOKEN_ALREADY_ISSUED", "이미 투표권을 받았습니다.");
+    }
+    return { blindSig };
+  }
+
+  /**
+   * 투표율. 공개 범위: NONE → 404, ELECTORATE → 로그인한 선거인만, PUBLIC → 누구나.
+   * 값은 TurnoutSnapshot 에 두고 turnoutRefreshMin 분이 지나야 다시 계산한다(0 = 매번, -1 = 마감 후에만).
+   * 마감 뒤에는 한 번 더 계산해 최종값으로 굳힌다. 선거인이 30명 미만이면 인원수를 빼고 비율만 준다.
+   */
+  async turnout(user: RequestUser | undefined, electionId: string): Promise<TurnoutResponse> {
+    const e = await this.prisma.election.findUnique({ where: { id: electionId } });
+    if (!e || e.status === "DRAFT" || e.turnoutVisibility === "NONE") throw notFound("투표율 페이지가 없습니다.");
+    if (e.turnoutVisibility === "ELECTORATE") {
+      if (!user) throw unauthorized();
+      const entry = user.studentId
+        ? await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId: user.studentId } } })
+        : null;
+      if (!entry || entry.ineligibleAt) throw forbidden("선거인만 볼 수 있는 페이지입니다.", "NOT_ELIGIBLE");
+    }
+
+    const now = this.clock.now();
+    const status = effectiveStatus(e, now);
+    const closed = now >= e.closesAt;
+    let snap = await this.prisma.turnoutSnapshot.findUnique({ where: { electionId } });
+    const stale =
+      !snap ||
+      (closed
+        ? snap.computedAt < e.closesAt // 마감 뒤 최종값을 아직 계산하지 않았다
+        : e.turnoutRefreshMin === 0 || (e.turnoutRefreshMin > 0 && now.getTime() - snap.computedAt.getTime() >= e.turnoutRefreshMin * 60_000));
+    if (stale) {
+      const [electorate, voted] = await Promise.all([
+        this.prisma.electorateEntry.count({ where: { electionId } }),
+        this.prisma.electorateEntry.count({ where: { electionId, tokenIssuedAt: { not: null } } }),
+      ]);
+      const data = { electorate, voted, computedAt: now };
+      try {
+        snap = await this.prisma.turnoutSnapshot.upsert({ where: { electionId }, create: { electionId, ...data }, update: data });
+      } catch (err) {
+        // 첫 계산이 동시에 두 번 일어났다: 먼저 들어간 값을 쓴다
+        if (!isUniqueViolation(err)) throw err;
+        snap = await this.prisma.turnoutSnapshot.findUniqueOrThrow({ where: { electionId } });
+      }
+    }
+    const s = snap!;
+
+    // "마감 후에만": 마감 전에는 선거인 수만 알려 준다
+    const hidden = e.turnoutRefreshMin < 0 && !closed;
+    const small = s.electorate < SMALL_ELECTORATE;
+    const q = hidden ? { quorumPct: quorumOf(e.rules as Rules, s.electorate, 0).quorumPct, quorumMet: null } : quorumOf(e.rules as Rules, s.electorate, s.voted);
+    return {
+      ...(small ? {} : { electorate: s.electorate }),
+      ...(small || hidden ? {} : { voted: s.voted }),
+      pct: hidden ? null : pct(s.voted, s.electorate),
+      quorumPct: q.quorumPct,
+      quorumMet: q.quorumMet,
+      status,
+      closesAt: e.closesAt,
+      updatedAt: hidden ? null : s.computedAt,
+    };
+  }
+}
