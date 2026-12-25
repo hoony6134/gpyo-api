@@ -9,6 +9,7 @@ import { PrismaService, type Tx } from "../common/prisma.service.js";
 import { ELECTION_MANAGE_PERMISSIONS } from "../rbac/permissions.js";
 import { RbacService } from "../rbac/rbac.service.js";
 import type { KeygenPostRequest, KeygenView } from "./dto.js";
+import { expireFreezeRequest } from "./freeze-request.js";
 import { canStartKeygen, keygenOf, keygenPublicKey, keygenStatus, newKeygen } from "./keygen.js";
 
 const json = (k: KeygenJson) => k as unknown as Prisma.InputJsonObject;
@@ -48,6 +49,7 @@ export class KeygenService {
     const keygen = threshold && canStartKeygen(e.keyThreshold, n) ? newKeygen(e.keyThreshold, n) : null;
     await tx.election.update({ where: { id: e.id }, data: { keygen: keygen ? json(keygen) : Prisma.DbNull, keygenStartedAt: keygen ? this.clock.now() : null } });
     await tx.trustee.updateMany({ where: { electionId: e.id }, data: { publicKey: null, keyProof: Prisma.DbNull, keySubmittedAt: null } });
+    await expireFreezeRequest(tx, this.audit, e.id);
     if (threshold) {
       await this.audit.append({
         actorId, action: "election.keygen.start", resourceType: "ELECTION", resourceId: e.id,

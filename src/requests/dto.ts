@@ -36,7 +36,7 @@ export class MyRequestDto {
   @ApiProperty() id!: string;
   @ApiProperty({ enum: ["NOT_ON_ROSTER", "WRONG_CATEGORY", "REISSUE_TOKEN", "OTHER"] }) kind!: string;
   @ApiProperty() reason!: string;
-  @ApiProperty({ enum: ["PENDING", "APPROVED", "REJECTED"] }) status!: string;
+  @ApiProperty({ enum: ["PENDING", "APPROVED", "REJECTED", "CLOSED"], description: "CLOSED 는 선거가 끝나 심사하지 않고 닫힌 신청이다. 반려가 아니며 note 와 decidedBy 가 없다" }) status!: string;
   @ApiProperty({ format: "date-time" }) createdAt!: Date;
   @ApiProperty({ type: String, format: "date-time", nullable: true }) decidedAt!: Date | null;
   @ApiProperty({ type: String, nullable: true, description: "심사자가 남긴 사유. 처리 전이거나 남기지 않았으면 null" }) note!: string | null;
@@ -88,6 +88,7 @@ export class DecisionResponse {
 export class RequestSummary {
   @ApiProperty({ description: "확정 뒤 수동 승인으로 명부에 추가된 사람 수" }) approved!: number;
   @ApiProperty() rejected!: number;
+  @ApiProperty({ description: "선거가 끝나 심사하지 않고 닫힌 신청 수" }) closed!: number;
   @ApiProperty() pending!: number;
   @ApiProperty({ type: Object, example: { NOT_ON_ROSTER: 2, OTHER: 1 }, description: "승인된 신청의 유형별 건수" })
   approvedByKind!: Record<string, number>;

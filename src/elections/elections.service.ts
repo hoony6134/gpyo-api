@@ -13,8 +13,9 @@ import { ELECTION_MANAGE_PERMISSIONS, ORG_LOCK_KEY } from "../rbac/permissions.j
 import { grantAllows, RbacService } from "../rbac/rbac.service.js";
 import { contentHash } from "../rosters/roster-parser.js";
 import type {
-  ClosingDto, ClosingResponse, ContestInput, CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, ElectionOrgDto, KeyModeDto, PatchElectionRequest, TrusteeKeyRequest,
+  ClosingDto, ClosingResponse, ContestInput, CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, ElectionOrgDto, ForcedTallyDto, KeyModeDto, PatchElectionRequest, TrusteeKeyRequest,
 } from "./dto.js";
+import { expireFreezeRequest } from "./freeze-request.js";
 import { sealIssuerSecret } from "./issuer-key.js";
 import { keygenOf, keygenPublicKey, keygenStatus, MAX_TRUSTEES, MIN_THRESHOLD, orderedKeygen } from "./keygen.js";
 import { KeygenService } from "./keygen.service.js";
@@ -23,13 +24,12 @@ import { openRosterHash, turnoutCounts } from "./open-electorate.js";
 import { WIN_RULE_KINDS, WIN_SUBJECTS } from "./outcome.js";
 import { checkBallotSize, contestJson, orderedContest, rankedSettings } from "./ranked.js";
 import { VISIBILITY_SETTLED, VISIBILITY_WIDTH } from "./visibility.js";
-import { APPROVAL_KINDS, effectiveStatus, MAX_APPROVERS, parseMilestones, quorumOf, type Rules } from "./status.js";
+import { APPROVAL_KINDS, approvalsBeyondProposer, effectiveStatus, MAX_APPROVERS, parseMilestones, quorumOf, type Rules } from "./status.js";
 
 /** 선거인이 이보다 적으면 실시간 투표율을 고를 수 없고, 투표율 페이지에서 인원수를 감춘다 (DESIGN 8.7). */
 export const SMALL_ELECTORATE = 30;
 
 const S = scheme(ristretto);
-const TX_LONG = { timeout: 60_000, maxWait: 15_000 };
 
 /**
  * DB(jsonb)에서 읽으면 키 순서가 바뀌므로, 밖으로 내보낼 때는 항상 같은 순서로 다시 만든다.
@@ -52,6 +52,10 @@ export const electionJsonOf = (e: Pick<Election, "electionJson">): ElectionJson 
 export const extensionDto = (x: { round: number; startsAt: Date; endsAt: Date; reason: string | null; createdAt: Date }) => ({
   round: x.round, previousClosesAt: x.startsAt, closesAt: x.endsAt, reason: x.reason, decidedAt: x.createdAt,
 });
+
+/** 개표 기준에 못 미쳤지만 개표하기로 한 선거면 그 시각과 이유. 아니면 null */
+export const forcedTallyOf = (e: Pick<Election, "tallyForcedAt" | "tallyForcedReason">): ForcedTallyDto | null =>
+  e.tallyForcedAt ? { decidedAt: e.tallyForcedAt, reason: e.tallyForcedReason ?? "" } : null;
 
 /** 선거를 연 곳. 단체 없이 만든 투표에서는 단체 이름 대신 만든 사람의 이름을 준다. */
 const ORG_SELECT = { select: { name: true, verifiedAt: true, personal: true, personalOwner: { select: { name: true } } } } as const;
@@ -298,9 +302,13 @@ export class ElectionsService {
         detail: {
           fields: Object.keys(body).filter((k) => (body as Record<string, unknown>)[k] !== undefined).sort(),
           ...(dropSnapshot ? { electorateSnapshotDropped: true } : {}),
+          // 확정에 필요한 승인 수를 낮추고 혼자 확정하는 일을 알아볼 수 있게 앞뒤 값을 남긴다
+          ...(approvalRules && approvalsBeyondProposer(approvalRules, "FREEZE") !== approvalsBeyondProposer(e.approvalRules, "FREEZE")
+            ? { freezeApprovals: { from: approvalsBeyondProposer(e.approvalRules, "FREEZE"), to: approvalsBeyondProposer(approvalRules, "FREEZE") } } : {}),
           ...(body.visibility !== undefined && body.visibility !== e.visibility ? { visibility: { from: e.visibility, to: body.visibility } } : {}),
         },
       }, tx);
+      await expireFreezeRequest(tx, this.audit, id);
       if (keyChanged) {
         // 방식이 바뀌면 맡겨 둔 키도 다른 종류의 것이라 쓸 수 없다. t 만 바뀐 문턱 방식에서는 위원의 비밀을 그대로 쓴다.
         if (key.keyMode !== e.keyMode) await tx.trusteeKeyEscrow.deleteMany({ where: { electionId: id } });
@@ -353,6 +361,7 @@ export class ElectionsService {
         actorId: user.id, action: "election.trustees.set", resourceType: "ELECTION", resourceId: id,
         detail: { userIds, keysKept: kept.filter((t) => t.keySubmittedAt).length, keysDropped: before.filter((t) => t.keySubmittedAt && !keptIds.has(t.userId)).length },
       }, tx);
+      if (kept.length !== before.length || userIds.length !== before.length) await expireFreezeRequest(tx, this.audit, id);
       // 문턱 방식: 위원 수와 번호가 키 절차의 기록에 묶여 있으므로, 명단이 조금이라도 바뀌면 새 이름으로 처음부터 다시 치른다.
       // 남은 위원도 통신 키부터 다시 낸다(보관소에 맡긴 비밀은 그대로 쓴다).
       if (e.keyMode === "THRESHOLD" && e.ballotType === "SECRET") {
@@ -439,6 +448,7 @@ export class ElectionsService {
         where: { id: t.id },
         data: { publicKey: body.h, keyProof: { c: body.pok.c, z: body.pok.z }, keySubmittedAt: this.clock.now() },
       });
+      if (t.publicKey !== body.h) await expireFreezeRequest(tx, this.audit, id);
       // 다른 키로 맡겨 둔 보관분은 이제 쓸모가 없다
       await tx.trusteeKeyEscrow.deleteMany({ where: { trusteeId: t.id, publicKey: { not: body.h } } });
       await this.audit.append({ actorId: user.id, action: "election.trustee.key", resourceType: "ELECTION", resourceId: id, detail: { index: t.index, h: body.h } }, tx);
@@ -449,117 +459,123 @@ export class ElectionsService {
   // ── 확정 ──
 
   /**
-   * 확정: 위원 전원의 키 확인 → 명부 스냅숏 → 발급 키 생성(비밀키는 암호화해 보관) → 투표함에 등록.
-   * 한 트랜잭션에서 하므로 투표함 등록이 실패하면 전부 취소된다.
+   * 지금 확정할 수 있는지 보고, 확정에 쓸 재료를 모은다. 선거 행을 잠근 트랜잭션 안에서 부른다.
+   * 다자 승인이 걸린 선거에서는 요청할 때 한 번, 마지막 승인으로 실행할 때 다시 한 번 본다.
    */
-  async freeze(user: RequestUser, id: string) {
-    return this.prisma.$transaction(async (tx) => {
-      const e = await this.lock(tx, id);
-      if (e.status !== "DRAFT") throw conflict("ELECTION_NOT_DRAFT", "이미 확정된 선거입니다.");
-      const now = this.clock.now();
-      if (e.closesAt <= now) throw unprocessable("ELECTION_WINDOW_PAST", "종료 시각이 이미 지났습니다.");
+  async checkFreeze(tx: Tx, e: Election, now: Date) {
+    const id = e.id;
+    if (e.status !== "DRAFT") throw conflict("ELECTION_NOT_DRAFT", "이미 확정된 선거입니다.");
+    if (e.closesAt <= now) throw unprocessable("ELECTION_WINDOW_PAST", "종료 시각이 이미 지났습니다.");
 
-      const contests = await tx.contest.findMany({ where: { electionId: id }, orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } });
-      if (contests.length === 0) throw unprocessable("NO_CONTESTS", "문항이 없습니다.");
+    const contests = await tx.contest.findMany({ where: { electionId: id }, orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } });
+    if (contests.length === 0) throw unprocessable("NO_CONTESTS", "문항이 없습니다.");
 
-      // 기명투표는 표를 암호화하지 않으므로 개표 위원도, 발급 키도, 투표함도 쓰지 않는다.
-      const open = e.ballotType === "OPEN";
-      // 순위 선택은 암호화한 표의 조합으로만 센다. 기명투표와 함께 쓸 수 없다.
-      if (open && contests.some((c) => c.type === "RANKED")) throw unprocessable("NOT_SUPPORTED", "기명투표에서는 순위 선택 문항을 쓸 수 없습니다. 문항 유형이나 투표 방식을 바꿔 주세요.");
-      const trustees = open ? [] : await tx.trustee.findMany({ where: { electionId: id }, orderBy: { index: "asc" } });
-      const threshold = !open && e.keyMode === "THRESHOLD";
-      const keygen = threshold ? keygenOf(e) : null;
-      if (!open) {
-        if (trustees.length === 0) throw unprocessable("NO_TRUSTEES", "개표 위원을 지정해 주세요.");
-        if (threshold) {
-          // 문턱 방식: 위원 전원이 키 절차의 세 단계를 마쳐야 선거 공개키가 정해진다. 불만이 올라온 절차는 무효다.
-          const t = e.keyThreshold ?? 0;
-          if (t < MIN_THRESHOLD || t > trustees.length) {
-            throw unprocessable("INVALID_THRESHOLD", `개표에 필요한 위원 수(${t}명)는 ${MIN_THRESHOLD}명 이상이고 개표 위원 수(${trustees.length}명)를 넘을 수 없습니다.`);
-          }
-          const stage = keygen && keygen.t === t && keygen.n === trustees.length ? keygenStatus(id, keygen).stage : null;
-          if (stage === "aborted") throw conflict("KEYGEN_ABORTED", "키 절차가 불만 제기로 무효가 되었습니다. 키 절차를 다시 시작해 주세요.");
-          if (stage !== "complete") throw conflict("KEYGEN_INCOMPLETE", "개표 위원 전원이 키 절차를 마쳐야 확정할 수 있습니다.");
-        } else if (trustees.some((t) => !t.publicKey || !t.keyProof)) throw conflict("TRUSTEE_KEYS_MISSING", "개표 위원 전원이 공개키를 내야 확정할 수 있습니다.");
-      }
+    // 기명투표는 표를 암호화하지 않으므로 개표 위원도, 발급 키도, 투표함도 쓰지 않는다.
+    const open = e.ballotType === "OPEN";
+    // 순위 선택은 암호화한 표의 조합으로만 센다. 기명투표와 함께 쓸 수 없다.
+    if (open && contests.some((c) => c.type === "RANKED")) throw unprocessable("NOT_SUPPORTED", "기명투표에서는 순위 선택 문항을 쓸 수 없습니다. 문항 유형이나 투표 방식을 바꿔 주세요.");
+    const trustees = open ? [] : await tx.trustee.findMany({ where: { electionId: id }, orderBy: { index: "asc" } });
+    const threshold = !open && e.keyMode === "THRESHOLD";
+    const keygen = threshold ? keygenOf(e) : null;
+    if (!open) {
+      if (trustees.length === 0) throw unprocessable("NO_TRUSTEES", "개표 위원을 지정해 주세요.");
+      if (threshold) {
+        // 문턱 방식: 위원 전원이 키 절차의 세 단계를 마쳐야 선거 공개키가 정해진다. 불만이 올라온 절차는 무효다.
+        const t = e.keyThreshold ?? 0;
+        if (t < MIN_THRESHOLD || t > trustees.length) {
+          throw unprocessable("INVALID_THRESHOLD", `개표에 필요한 위원 수(${t}명)는 ${MIN_THRESHOLD}명 이상이고 개표 위원 수(${trustees.length}명)를 넘을 수 없습니다.`);
+        }
+        const stage = keygen && keygen.t === t && keygen.n === trustees.length ? keygenStatus(id, keygen).stage : null;
+        if (stage === "aborted") throw conflict("KEYGEN_ABORTED", "키 절차가 불만 제기로 무효가 되었습니다. 키 절차를 다시 시작해 주세요.");
+        if (stage !== "complete") throw conflict("KEYGEN_INCOMPLETE", "개표 위원 전원이 키 절차를 마쳐야 확정할 수 있습니다.");
+      } else if (trustees.some((t) => !t.publicKey || !t.keyProof)) throw conflict("TRUSTEE_KEYS_MISSING", "개표 위원 전원이 공개키를 내야 확정할 수 있습니다.");
+    }
 
-      // 초안에서 명부를 미리 떠서 고쳐 두었으면 그 명부를 그대로 굳힌다. 아니면 지금 명단에서 뜬다.
-      // 명부 없는 선거: 명부를 뜨지 않는다. 관리자가 적은 전체 학생 수와 그 출처를 굳히고, 참여 기록은 투표권을 줄 때 생긴다.
-      const openMode = e.electorateMode === "OPEN";
-      const openNote = e.electorateNote?.trim() ?? "";
-      if (openMode && (!e.electorateTotal || e.electorateTotal < 1 || !openNote)) {
-        throw unprocessable("ELECTORATE_TOTAL_REQUIRED", "전체 학생 수와 그 수의 출처를 적어 주세요.");
-      }
-      const taken = !openMode && e.electorateTakenAt !== null;
-      if (!openMode && !taken && !e.groupVersionId) throw unprocessable("NO_ROSTER", "선거인 명부로 쓸 명단을 지정해 주세요.");
-      const members = openMode
-        ? []
-        : taken
-          ? await tx.electorateEntry.findMany({ where: { electionId: id } })
-          : await tx.groupMember.findMany({ where: { versionId: e.groupVersionId!, ...(e.categoryFilter ? { category: e.categoryFilter } : {}) } });
-      if (!openMode && members.length === 0) throw unprocessable("EMPTY_ELECTORATE", "선거인이 한 명도 없습니다.");
-      const size = openMode ? e.electorateTotal! : members.length;
-      const hashOf = () => (openMode ? openRosterHash(size, openNote) : contentHash(members));
-      const frozenMode = openMode ? { electorateMode: "OPEN", electorateTotal: size } : {};
-      if (size < SMALL_ELECTORATE && e.turnoutVisibility !== "NONE" && e.turnoutRefreshMin === 0) {
-        throw unprocessable("TURNOUT_REALTIME_TOO_SMALL", `선거인이 ${SMALL_ELECTORATE}명 미만이면 투표율을 실시간으로 공개할 수 없습니다.`);
-      }
+    // 초안에서 명부를 미리 떠서 고쳐 두었으면 그 명부를 그대로 굳힌다. 아니면 지금 명단에서 뜬다.
+    // 명부 없는 선거: 명부를 뜨지 않는다. 관리자가 적은 전체 학생 수와 그 출처를 굳히고, 참여 기록은 투표권을 줄 때 생긴다.
+    const openMode = e.electorateMode === "OPEN";
+    const openNote = e.electorateNote?.trim() ?? "";
+    if (openMode && (!e.electorateTotal || e.electorateTotal < 1 || !openNote)) {
+      throw unprocessable("ELECTORATE_TOTAL_REQUIRED", "전체 학생 수와 그 수의 출처를 적어 주세요.");
+    }
+    const taken = !openMode && e.electorateTakenAt !== null;
+    if (!openMode && !taken && !e.groupVersionId) throw unprocessable("NO_ROSTER", "선거인 명부로 쓸 명단을 지정해 주세요.");
+    const members = openMode
+      ? []
+      : taken
+        ? await tx.electorateEntry.findMany({ where: { electionId: id } })
+        : await tx.groupMember.findMany({ where: { versionId: e.groupVersionId!, ...(e.categoryFilter ? { category: e.categoryFilter } : {}) } });
+    if (!openMode && members.length === 0) throw unprocessable("EMPTY_ELECTORATE", "선거인이 한 명도 없습니다.");
+    const size = openMode ? e.electorateTotal! : members.length;
+    if (size < SMALL_ELECTORATE && e.turnoutVisibility !== "NONE" && e.turnoutRefreshMin === 0) {
+      throw unprocessable("TURNOUT_REALTIME_TOO_SMALL", `선거인이 ${SMALL_ELECTORATE}명 미만이면 투표율을 실시간으로 공개할 수 없습니다.`);
+    }
+    return { contests, open, trustees, threshold, keygen, openMode, openNote, taken, members, size };
+  }
 
-      const rules = e.rules as Rules;
-      const rosterRows = members.map((m) => ({ electionId: id, studentId: m.studentId, name: m.name, email: m.email, category: m.category, source: m.source }));
-      if (open) {
-        if (!taken && !openMode) await tx.electorateEntry.createMany({ data: rosterRows });
-        const rosterHash = hashOf();
-        await tx.election.update({ where: { id }, data: { status: "FROZEN", frozenAt: now, rosterHash, electorateTakenAt: openMode ? null : e.electorateTakenAt ?? now, ...(openMode ? { electorateNote: openNote } : {}) } });
-        await this.audit.append({
-          actorId: user.id, action: "election.freeze", resourceType: "ELECTION", resourceId: id,
-          detail: { electorate: size, ...frozenMode, rosterHash, groupVersionId: e.groupVersionId, ballotType: "OPEN", approvalRules: e.approvalRules as Prisma.InputJsonObject },
-        }, tx);
-        return { id, status: effectiveStatus({ ...e, status: "FROZEN" }, now) as string };
-      }
-      const sk = await blindToken.generateIssuerKey(2048);
-      const election: ElectionJson = {
-        id,
-        title: e.title,
-        contests: contests.map(contestJson),
-        issuerKey: { n: sk.n.toString(16), e: sk.e.toString(16) },
-        ...(keygen ? { keygen } : { trustees: trustees.map((t) => ({ h: t.publicKey!, pok: t.keyProof as { c: string; z: string } })) }),
-        allowRevote: rules.revote === true,
-      };
-      checkBallotSize(election.contests);
-      let h: string;
-      try {
-        h = Buffer.from(ristretto.enc(electionKey(election).h)).toString("hex");
-      } catch {
-        throw unprocessable("INVALID_TRUSTEE_KEY", threshold ? "키 절차의 기록을 확인하지 못했습니다." : "개표 위원의 공개키 증명을 확인하지 못했습니다.");
-      }
-
+  /**
+   * 확정: 위원 전원의 키 확인 → 명부 스냅숏 → 발급 키 생성(비밀키는 암호화해 보관) → 투표함에 등록.
+   * 선거 행을 잠근 트랜잭션 안에서 부른다(LifecycleService 의 FREEZE). 한 트랜잭션이므로 투표함 등록이 실패하면 전부 취소된다.
+   * by 는 다자 승인을 거쳤을 때 감사 로그에 덧붙이는 요청 id 와 승인한 사람들이다.
+   */
+  async freezeLocked(tx: Tx, e: Election, now: Date, actorId: string, by: Record<string, unknown>): Promise<void> {
+    const id = e.id;
+    const { contests, open, trustees, threshold, keygen, openMode, openNote, taken, members, size } = await this.checkFreeze(tx, e, now);
+    const hashOf = () => (openMode ? openRosterHash(size, openNote) : contentHash(members));
+    const frozenMode = openMode ? { electorateMode: "OPEN", electorateTotal: size } : {};
+    const rules = e.rules as Rules;
+    const rosterRows = members.map((m) => ({ electionId: id, studentId: m.studentId, name: m.name, email: m.email, category: m.category, source: m.source }));
+    if (open) {
       if (!taken && !openMode) await tx.electorateEntry.createMany({ data: rosterRows });
       const rosterHash = hashOf();
-      await tx.issuerKey.create({ data: { electionId: id, enc: sealIssuerSecret(this.config.issuerKek, id, sk.d) } });
-      await tx.election.update({
-        where: { id },
-        data: {
-          status: "FROZEN", frozenAt: now, rosterHash, electorateTakenAt: openMode ? null : e.electorateTakenAt ?? now,
-          ...(openMode ? { electorateNote: openNote } : {}),
-          issuerPublicKey: election.issuerKey.n, encryptionPublicKey: h,
-          electionJson: election as unknown as Prisma.InputJsonObject,
-        },
-      });
-      // 투표함 호출을 감사 로그보다 먼저 둔다: 감사 로그의 잠금을 쥔 채로 바깥 호출을 기다리지 않기 위해서다.
-      // 개표 기준이 있으면 투표함은 기준 충족을 확인받기 전까지 복호화 제출을 받지 않는다 (DESIGN 8.3: 미달이면 표를 열지 않는다)
-      const holdDecryptions = quorumOf(rules, size, 0).quorumPct !== null;
-      await this.box.registerElection(id, { election, opensAt: e.opensAt.toISOString(), closesAt: e.closesAt.toISOString(), ...(holdDecryptions ? { holdDecryptions } : {}) });
+      await tx.election.update({ where: { id }, data: { status: "FROZEN", frozenAt: now, rosterHash, electorateTakenAt: openMode ? null : e.electorateTakenAt ?? now, ...(openMode ? { electorateNote: openNote } : {}) } });
       await this.audit.append({
-        actorId: user.id, action: "election.freeze", resourceType: "ELECTION", resourceId: id,
-        detail: {
-          electorate: size, ...frozenMode, rosterHash, groupVersionId: e.groupVersionId, issuerKeyN: election.issuerKey.n, encryptionKey: h,
-          ...(keygen ? { keyMode: "THRESHOLD", threshold: keygen.t, trustees: keygen.n, ceremony: keygen.ceremony } : {}),
-          approvalRules: e.approvalRules as Prisma.InputJsonObject,
-        },
+        actorId, action: "election.freeze", resourceType: "ELECTION", resourceId: id,
+        detail: { electorate: size, ...frozenMode, rosterHash, groupVersionId: e.groupVersionId, ballotType: "OPEN", approvalRules: e.approvalRules as Prisma.InputJsonObject, ...by },
       }, tx);
-      return { id, status: effectiveStatus({ ...e, status: "FROZEN" }, now) as string };
-    }, TX_LONG);
+      return;
+    }
+    const sk = await blindToken.generateIssuerKey(2048);
+    const election: ElectionJson = {
+      id,
+      title: e.title,
+      contests: contests.map(contestJson),
+      issuerKey: { n: sk.n.toString(16), e: sk.e.toString(16) },
+      ...(keygen ? { keygen } : { trustees: trustees.map((t) => ({ h: t.publicKey!, pok: t.keyProof as { c: string; z: string } })) }),
+      allowRevote: rules.revote === true,
+    };
+    checkBallotSize(election.contests);
+    let h: string;
+    try {
+      h = Buffer.from(ristretto.enc(electionKey(election).h)).toString("hex");
+    } catch {
+      throw unprocessable("INVALID_TRUSTEE_KEY", threshold ? "키 절차의 기록을 확인하지 못했습니다." : "개표 위원의 공개키 증명을 확인하지 못했습니다.");
+    }
+
+    if (!taken && !openMode) await tx.electorateEntry.createMany({ data: rosterRows });
+    const rosterHash = hashOf();
+    await tx.issuerKey.create({ data: { electionId: id, enc: sealIssuerSecret(this.config.issuerKek, id, sk.d) } });
+    await tx.election.update({
+      where: { id },
+      data: {
+        status: "FROZEN", frozenAt: now, rosterHash, electorateTakenAt: openMode ? null : e.electorateTakenAt ?? now,
+        ...(openMode ? { electorateNote: openNote } : {}),
+        issuerPublicKey: election.issuerKey.n, encryptionPublicKey: h,
+        electionJson: election as unknown as Prisma.InputJsonObject,
+      },
+    });
+    // 투표함 호출을 감사 로그보다 먼저 둔다: 감사 로그의 잠금을 쥔 채로 바깥 호출을 기다리지 않기 위해서다.
+    // 개표 기준이 있으면 투표함은 기준 충족을 확인받기 전까지 복호화 제출을 받지 않는다 (DESIGN 8.3: 미달이면 표를 열지 않는다)
+    const holdDecryptions = quorumOf(rules, size, 0).quorumPct !== null;
+    await this.box.registerElection(id, { election, opensAt: e.opensAt.toISOString(), closesAt: e.closesAt.toISOString(), ...(holdDecryptions ? { holdDecryptions } : {}) });
+    await this.audit.append({
+      actorId, action: "election.freeze", resourceType: "ELECTION", resourceId: id,
+      detail: {
+        electorate: size, ...frozenMode, rosterHash, groupVersionId: e.groupVersionId, issuerKeyN: election.issuerKey.n, encryptionKey: h,
+        ...(keygen ? { keyMode: "THRESHOLD", threshold: keygen.t, trustees: keygen.n, ceremony: keygen.ceremony } : {}),
+        approvalRules: e.approvalRules as Prisma.InputJsonObject, ...by,
+      },
+    }, tx);
   }
 
   // ── 조회 ──
@@ -646,7 +662,7 @@ export class ElectionsService {
       turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin, visibility: e.visibility,
       ballotType: e.ballotType, electorateMode: e.electorateMode,
       electorateTotal: e.electorateMode === "OPEN" ? e.electorateTotal : null, electorateNote: e.electorateMode === "OPEN" ? e.electorateNote : null,
-      extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason,
+      extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason, forcedTally: forcedTallyOf(e),
       me: {
         eligible, tokenIssuedAt: entry?.tokenIssuedAt ?? null,
         trustee: trustee ? { index: trustee.index, keySubmitted: !!trustee.keySubmittedAt, ...(key.escrowKeyId(trustee) ? { escrowKeyId: key.escrowKeyId(trustee)! } : {}) } : null,
@@ -755,7 +771,7 @@ export class ElectionsService {
       ...(e.electorateEmpty ? { electorateEmpty: true } : {}),
       boxBallots: head?.count ?? null, ballots, boxStatus: head?.status ?? null,
       approvalRules: e.approvalRules, extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason,
-      tallyReleasedAt: e.tallyReleasedAt, excluded,
+      tallyReleasedAt: e.tallyReleasedAt, forcedTally: forcedTallyOf(e), excluded,
       ...(turnout ? quorumOf(e.rules as Rules, turnout.electorate, turnout.valid) : { quorumPct: quorumOf(e.rules as Rules, 0, 0).quorumPct, quorumMet: null }),
       trustees: e.trustees.map((t) => ({
         index: t.index, userId: t.userId, name: t.user.name,

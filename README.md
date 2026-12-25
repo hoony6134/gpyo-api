@@ -87,7 +87,8 @@ api/index.ts      Vercel 함수 진입점
 - 문턱 방식의 개표 위원 키(실험 기능): 선거의 `keyMode`(`ALL` 기본, `THRESHOLD`)와 `keyThreshold`, 키 절차 `GET/POST /elections/:id/keygen`, `POST /elections/:id/keygen/restart`, 마감 공고 `GET /elections/:id/closing`. 키 절차의 기록은 초안 단계에서 이 서비스가 `Election.keygen` 에 받아 두고(위원이 누구이고 몇 번인지 아는 곳이 여기입니다), 확정할 때 끝난 기록을 `ElectionJson.keygen` 으로 투표함에 등록합니다. 기록의 확인은 모두 gpyo-crypto 의 `dkgAccept` 가 하고, 선거 행을 잠근 트랜잭션 안에서 읽고 씁니다. 서버가 할 수 있는 일과 위원이 확인해야 하는 것은 gpyo-crypto 의 PROTOCOL.md 10절에 있습니다.
 - 공개 범위: 선거의 `visibility`(`PUBLIC` 기본, `MEMBERS`, `ELECTORATE`)와 `PUT /elections/:id/visibility`. 선거 하나를 가리키는 모든 경로(`/elections/:id…`)는 문지기(`src/auth/access.guard.ts`)에서 권한보다 먼저 공개 범위(`src/elections/visibility.ts`)를 지납니다. 볼 수 없는 선거는 없는 선거와 똑같은 404 로, 로그인하면 볼 수 있는 선거는 401 로 답합니다. 투표함의 공개 게시판은 이 서비스 밖에 있어 막지 못합니다. 투표함 주소와 선거 정의를 공개 범위 밖의 사람에게 주지 않을 뿐입니다.
 - 단체 없이 만드는 투표: `POST /me/elections`. 명부 없는 선거(`electorateMode: "OPEN"`)만 됩니다. 선거는 만든 사람의 개인 공간(`Organization.personal`, 사람마다 하나)에 담깁니다. 개인 공간은 단체가 아닙니다: `RbacService.findOrg` 가 없는 단체로 답하고, `GET /orgs` 와 단체 수 한도, `GET /me` 의 `grants` 에서 빠지며, 선거의 `org` 에는 만든 사람의 이름이 나갑니다. 단체를 목록으로 내거나 세는 코드를 새로 쓸 때는 `personal: false` 로 거르세요.
-- 연장, 미개표 종결, 이의신청, 다자 승인, 기명투표, 자격 심사, 토큰 재발급은 스키마만 있습니다.
+- 다자 승인을 거는 행위는 `src/elections/status.ts` 의 `APPROVAL_KINDS` 에 있고, 조건 확인과 실행은 `src/elections/lifecycle.service.ts` 한곳에서 합니다. 확정(`FREEZE`)과 개표 기준 미달 강제 개표(`FORCE_TALLY`)도 같은 길을 지납니다. 확정 승인을 기다리는 초안이 바뀌면 그 요청은 만료됩니다(`src/elections/freeze-request.ts`). 초안에 새 설정을 더할 때 이 함수를 함께 부르세요.
+- 증빙 첨부와 투표권 재발급은 스키마만 있습니다.
 
 ## 배포 (Vercel)
 

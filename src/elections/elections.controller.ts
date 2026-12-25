@@ -183,14 +183,6 @@ export class ElectionAdminController {
     return this.keygen.restartByAdmin(user, id);
   }
 
-  @Post("elections/:id/freeze")
-  @HttpCode(200)
-  @RequirePerm("election.freeze", "ELECTION", "id")
-  @ApiOkResponse({ type: IdResponse })
-  freeze(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<IdResponse> {
-    return this.elections.freeze(user, id);
-  }
-
   @Get("elections/:id/admin")
   @RequirePerm("turnout.view_aggregate", "ELECTION", "id")
   @ApiOkResponse({ type: ElectionAdminView })

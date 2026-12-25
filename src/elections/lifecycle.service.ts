@@ -7,9 +7,9 @@ import type { Tx } from "../common/prisma.service.js";
 import type { Permission } from "../rbac/permissions.js";
 import { type ElectorateChange, ElectorateService, openElectorate, participationBlock } from "./electorate.service.js";
 import { type MarkChange, ParticipantsService } from "./participants.service.js";
-import { electionJsonOf } from "./elections.service.js";
+import { electionJsonOf, ElectionsService } from "./elections.service.js";
 import { turnoutCounts } from "./open-electorate.js";
-import { effectiveStatus, extensionRuleOf, quorumOf, type Rules } from "./status.js";
+import { effectiveStatus, extensionRuleOf, pct, quorumOf, type Rules } from "./status.js";
 
 /** 사유의 길이 한도 */
 export const REASON_MAX = 500;
@@ -17,6 +17,7 @@ export const REASON_MAX = 500;
 /** 다자 승인을 거칠 수 있는 행위 (수동 승인은 심사 쪽에서 따로 다룬다) */
 export const LIFECYCLE_KINDS = [
   "EXTEND", "EARLY_CLOSE", "CANCEL", "CLOSE_UNOPENED", "INVALIDATE", "EXPORT_VOTER_LIST", "ROSTER_CHANGE_AFTER_FREEZE",
+  "FREEZE", "FORCE_TALLY",
 ] as const satisfies readonly ActionKind[];
 export type LifecycleKind = (typeof LIFECYCLE_KINDS)[number];
 
@@ -29,6 +30,9 @@ export const KIND_PERMISSION: Record<LifecycleKind, Permission> = {
   INVALIDATE: "election.cancel",
   EXPORT_VOTER_LIST: "electorate.participation",
   ROSTER_CHANGE_AFTER_FREEZE: "eligibility.review",
+  FREEZE: "election.freeze",
+  // 미달인 선거를 어떻게 끝낼지 정하는 일이라 미개표 종결과 같은 권한으로 한다. tally.run 은 정해진 대로 개표하는 권한이다.
+  FORCE_TALLY: "election.cancel",
 };
 
 export type ActionPayload = { reason: string; closesAt?: string; studentId?: string } & Partial<ElectorateChange> & Partial<MarkChange>;
@@ -56,7 +60,7 @@ const counts = async (tx: Tx, e: Election) => {
 const votedOf = (c: { issued: number; valid?: number }) => c.valid ?? c.issued;
 
 /**
- * 선거의 상태를 바꾸는 민감한 행위: 연장, 조기 종료, 취소, 미개표 종결, 무효 처리, 투표자 명단 추출, 확정 후 명부 제외.
+ * 선거의 상태를 바꾸는 민감한 행위: 확정, 연장, 조기 종료, 취소, 미개표 종결, 강제 개표, 무효 처리, 투표자 명단 추출, 확정 후 명부 제외.
  * 행위마다 "지금 할 수 있는가"(check)와 "실행"(execute)을 따로 둔다. 다자 승인이 걸리면 발의할 때 check 만 하고,
  * 마지막 승인 때 check 를 다시 한 뒤 execute 한다. 둘 다 선거 행을 잠근 트랜잭션 안에서 부른다.
  */
@@ -64,7 +68,7 @@ const votedOf = (c: { issued: number; valid?: number }) => c.valid ?? c.issued;
 export class LifecycleService {
   constructor(
     private readonly audit: AuditService, private readonly box: BoxClient, private readonly electorate: ElectorateService,
-    private readonly participants: ParticipantsService,
+    private readonly participants: ParticipantsService, private readonly elections: ElectionsService,
   ) {}
 
   /** 요청 본문에서 행위에 필요한 값만 추려 검증한다. 저장되는 payload 가 된다. */
@@ -85,6 +89,7 @@ export class LifecycleService {
         return { reason: reasonOf(body.reason, true), studentId };
       }
       case "EARLY_CLOSE":
+      case "FREEZE":
         return { reason: reasonOf(body.reason, false) };
       default:
         return { reason: reasonOf(body.reason, true) };
@@ -98,6 +103,8 @@ export class LifecycleService {
     switch (kind) {
       case "EXTEND": {
         if (status !== "OPEN" && status !== "CLOSED") throw conflict("ELECTION_NOT_OPEN", "투표 중이거나 마감한 뒤 개표 전인 선거만 연장할 수 있습니다.");
+        // 강제 개표로 정한 뒤에는 복호화가 나왔을 수 있어 표를 더 받지 않는다
+        if (e.tallyForcedAt) throw conflict("TALLY_FORCED", "강제 개표하기로 한 선거는 연장할 수 없습니다.");
         const rule = extensionRuleOf(rules);
         if (!rule) throw conflict("EXTENSION_NOT_ALLOWED", "연장을 허용하지 않은 선거입니다.");
         const c = await counts(tx, e);
@@ -129,6 +136,17 @@ export class LifecycleService {
       case "CLOSE_UNOPENED":
         if (status !== "CLOSED") throw conflict("ELECTION_NOT_CLOSED", "투표가 끝났고 아직 개표하지 않은 선거만 미개표로 종결할 수 있습니다.");
         return;
+      case "FREEZE":
+        await this.elections.checkFreeze(tx, e, now);
+        return;
+      case "FORCE_TALLY": {
+        if (status !== "CLOSED") throw conflict("ELECTION_NOT_CLOSED", "투표가 끝났고 아직 개표하지 않은 선거만 강제로 개표할 수 있습니다.");
+        if (e.tallyForcedAt) throw conflict("TALLY_FORCED", "이미 강제 개표하기로 한 선거입니다.");
+        const c = await counts(tx, e);
+        const { quorumMet } = quorumOf(rules, c.electorate, votedOf(c));
+        if (quorumMet !== false) throw conflict("QUORUM_MET", "개표 기준이 없거나 이미 충족한 선거는 강제 개표가 필요하지 않습니다. 그대로 개표해 주세요.");
+        return;
+      }
       case "INVALIDATE":
         if (status !== "TALLIED" && status !== "PUBLISHED") throw conflict("NOT_TALLIED", "개표한 선거만 무효로 처리할 수 있습니다.");
         return;
@@ -161,13 +179,13 @@ export class LifecycleService {
     const log = (action: string, detail: Record<string, unknown>) =>
       this.audit.append({ actorId: ctx.actorId, action, resourceType: "ELECTION", resourceId: e.id, detail: { ...detail, ...by } }, tx);
 
-    // 선거가 끝나면 그 안에서 기다리던 일도 끝낸다: 승인을 기다리던 요청은 만료하고, 심사를 기다리던 이의신청은 닫는다.
+    // 선거가 끝나면 그 안에서 기다리던 일도 끝낸다: 승인을 기다리던 요청은 만료하고, 심사를 기다리던 이의신청은 닫는다(반려가 아니다).
     // 끝난 선거의 명부에 사람을 넣거나 기간을 늘릴 일은 없다.
     const endPending = async () => {
       const actions = await tx.pendingAction.updateMany({
         where: { electionId: e.id, status: "PENDING", ...(ctx.actionId ? { id: { not: ctx.actionId } } : {}) }, data: { status: "EXPIRED" },
       });
-      const requests = await tx.eligibilityRequest.updateMany({ where: { electionId: e.id, status: "PENDING" }, data: { status: "REJECTED", decidedAt: now } });
+      const requests = await tx.eligibilityRequest.updateMany({ where: { electionId: e.id, status: "PENDING" }, data: { status: "CLOSED", decidedAt: now } });
       if (actions.count + requests.count > 0)
         await this.audit.append({
           actorId: null, action: "election.pending.close", resourceType: "ELECTION", resourceId: e.id,
@@ -214,6 +232,24 @@ export class LifecycleService {
         await log("election.close_unopened", { ...turnout, quorumPct: q.quorumPct, quorumMet: q.quorumMet });
         return {};
       }
+      case "FREEZE":
+        await this.elections.freezeLocked(tx, e, now, ctx.actorId, { ...(p.reason ? { reason: p.reason } : {}), ...by });
+        return {};
+      case "FORCE_TALLY": {
+        const turnout = await counts(tx, e);
+        const q = quorumOf(e.rules as Rules, turnout.electorate, votedOf(turnout));
+        await tx.election.update({ where: { id: e.id }, data: { tallyForcedAt: now, tallyForcedReason: p.reason, tallyReleasedAt: e.tallyReleasedAt ?? now } });
+        // 기준에 못 미친 선거를 두고 기다리던 연장과 미개표 종결 요청은 더 맞지 않는다. 나중에 승인되지 않게 만료시킨다.
+        const stale = await tx.pendingAction.updateMany({
+          where: { electionId: e.id, status: "PENDING", kind: { in: ["EXTEND", "CLOSE_UNOPENED"] } }, data: { status: "EXPIRED" },
+        });
+        // 투표함이 부분 복호화를 받기 시작한다. 이미 풀린 투표함에 다시 불러도 된다.
+        if (secret) await this.box.releaseDecryptions(e.id);
+        await log("election.tally.force", {
+          ...turnout, quorumPct: q.quorumPct, turnoutPct: pct(votedOf(turnout), turnout.electorate), ...(stale.count ? { expiredActions: stale.count } : {}),
+        });
+        return {};
+      }
       case "INVALIDATE": {
         await tx.election.update({ where: { id: e.id }, data: { status: "INVALIDATED", endedAt: now, endedReason: p.reason } });
         await endPending();
@@ -240,6 +276,6 @@ export class LifecycleService {
 
   /** 개표 기준을 충족하지 못한 선거는 표를 열지 않는다 */
   static quorumShortfall(): ApiError {
-    return unprocessable("QUORUM_NOT_MET", "개표 기준을 충족하지 못해 개표할 수 없습니다. 연장하거나 미개표로 종결해 주세요.");
+    return unprocessable("QUORUM_NOT_MET", "개표 기준을 충족하지 못해 개표할 수 없습니다. 연장하거나 미개표로 종결하거나, 이유를 남기고 강제로 개표해 주세요.");
   }
 }

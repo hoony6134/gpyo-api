@@ -65,7 +65,7 @@ export class PendingActionDto {
   @ApiProperty() id!: string;
   @ApiProperty() electionId!: string;
   @ApiProperty() electionTitle!: string;
-  @ApiProperty({ enum: ["EXTEND", "EARLY_CLOSE", "CANCEL", "CLOSE_UNOPENED", "INVALIDATE", "EXPORT_VOTER_LIST", "ROSTER_CHANGE_AFTER_FREEZE"] }) kind!: string;
+  @ApiProperty({ enum: ["EXTEND", "EARLY_CLOSE", "CANCEL", "CLOSE_UNOPENED", "INVALIDATE", "EXPORT_VOTER_LIST", "ROSTER_CHANGE_AFTER_FREEZE", "FREEZE", "FORCE_TALLY"] }) kind!: string;
   @ApiProperty({ enum: ["PENDING", "EXECUTED", "REJECTED", "EXPIRED", "WITHDRAWN"] }) status!: string;
   @ApiProperty() reason!: string;
   @ApiProperty({ type: String, format: "date-time", nullable: true, description: "연장이면 새 종료 시각" }) closesAt!: string | null;

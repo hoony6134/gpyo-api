@@ -8,6 +8,7 @@ import { ApiError, badRequest, conflict, forbidden, notFound, unprocessable } fr
 import { PrismaService, type Tx } from "../common/prisma.service.js";
 import { RbacService } from "../rbac/rbac.service.js";
 import { contentHash } from "../rosters/roster-parser.js";
+import { expireFreezeRequest } from "./freeze-request.js";
 import { approvalsBeyondProposer, effectiveStatus, type Rules } from "./status.js";
 
 /** 투표 시작 전에 선거인 명부에 할 수 있는 일 */
@@ -249,6 +250,7 @@ export class ElectorateService {
       data: { ...patch, rosterHash, electorateEmpty: frozen && rows.length === 0, electorateTakenAt: e.electorateTakenAt ?? now },
     });
     await tx.turnoutSnapshot.updateMany({ where: { electionId }, data: { electorate: rows.length } });
+    if (!frozen) await expireFreezeRequest(tx, this.audit, electionId);
     await log(`electorate.${c.op.toLowerCase()}`, {
       ...detail, before, after: rows.length,
       ...(frozen ? { previousRosterHash: e.rosterHash, rosterHash } : {}),
@@ -391,13 +393,18 @@ const rowOf = (r: { studentId: string; name: string; category: string | null; to
 
 /**
  * 참여 현황을 볼 수 없는 상태면 그 이유. 투표가 시작된 뒤부터, 명단 추출을 꺼 두지 않은 선거에서만 본다.
- * 명부 없는 선거는 참여자를 살펴 무효로 표시하는 것이 자격을 확인하는 유일한 길이라, 꺼 두는 설정을 따르지 않는다.
+ * 명부 없는 선거는 참여자를 살펴 무효로 표시하는 것이 자격을 확인하는 유일한 길이라, 꺼 두는 설정(enabled)을 따르지 않는다.
+ * 투표 중에는 보지 않기로 한 설정(whileOpen: false)은 두 방식 모두 따른다. 무효 표시는 어차피 투표가 끝난 뒤에만 한다.
+ * 연장해서 투표가 다시 열리면 다시 막힌다. 적지 않은 선거는 투표 중에도 볼 수 있다.
  */
 export function participationBlock(e: Election, now: Date): ApiError | null {
   const status = effectiveStatus(e, now);
   if (status === "DRAFT") return conflict("ELECTION_NOT_FROZEN", "아직 선거인 명부가 확정되지 않았습니다.");
   if (e.electorateMode !== "OPEN" && (e.rules as Rules).voterList?.enabled === false) return conflict("VOTER_LIST_DISABLED", "투표자 명단 추출을 꺼 둔 선거입니다.");
   if (status === "FROZEN") return conflict("VOTER_LIST_NOT_YET", "투표가 시작된 뒤부터 볼 수 있습니다.");
+  if (status === "OPEN" && (e.rules as Rules).voterList?.whileOpen === false) {
+    return conflict("VOTER_LIST_AFTER_CLOSE", "투표가 끝난 뒤에만 볼 수 있게 정한 선거입니다.");
+  }
   if (status === "CANCELLED") return conflict("ELECTION_CANCELLED", "취소된 선거입니다.");
   return null;
 }

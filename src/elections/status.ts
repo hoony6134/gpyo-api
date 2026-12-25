@@ -26,7 +26,10 @@ export type Rules = {
   extension?: { enabled?: boolean; max?: number; maxMinutes?: number };
   /** 기권 선택지를 두었는지. 당선·가결 판정에서 기권을 유효 투표에서 뺀다 */
   abstain?: boolean;
-  /** 투표자 명단 추출. whileOpen 이면 투표 중에도 뽑을 수 있다(기본은 마감 후에만) */
+  /**
+   * 참여 현황(누가 투표권을 받았는지) 보기와 내보내기. enabled: false 면 언제나 막는다.
+   * whileOpen: false 면 투표가 끝난 뒤에만 볼 수 있다. 적지 않은 선거는 투표 중에도 볼 수 있다.
+   */
   voterList?: { enabled?: boolean; whileOpen?: boolean };
   /** 투표율 마일스톤. 보여 주기만 하고 개표를 막지 않는다 */
   milestones?: unknown;
@@ -108,14 +111,18 @@ export function extensionRuleOf(rules: Rules): { max: number; maxMinutes: number
 /** 다자 승인을 걸 수 있는 행위 (DESIGN 7.4) */
 export const APPROVAL_KINDS = [
   "MANUAL_APPROVAL", "ROSTER_CHANGE_AFTER_FREEZE", "EXTEND", "EARLY_CLOSE", "CANCEL", "CLOSE_UNOPENED", "INVALIDATE", "EXPORT_VOTER_LIST",
+  "FREEZE", "FORCE_TALLY",
 ] as const;
 export type ApprovalKind = (typeof APPROVAL_KINDS)[number];
 export const MAX_APPROVERS = 5;
 
-/** 행위에 필요한 승인자 수(1 = 단독 처리). 설정에 없으면 1. */
+/**
+ * 행위에 필요한 승인자 수(1 = 단독 처리). 설정에 없으면 1.
+ * 강제 개표가 생기기 전에 확정한 선거에는 그 설정이 없다. 확정한 설정은 바꿀 수 없으므로, 같은 상황에서 쓰는 미개표 종결의 수를 따른다.
+ */
 export function approversOf(approvalRules: unknown, kind: ApprovalKind): number {
   const r = (approvalRules && typeof approvalRules === "object" ? approvalRules : {}) as Record<string, unknown>;
-  const n = r[kind];
+  const n = r[kind] ?? (kind === "FORCE_TALLY" ? r.CLOSE_UNOPENED : undefined);
   return typeof n === "number" && Number.isInteger(n) && n >= 1 ? Math.min(n, MAX_APPROVERS) : 1;
 }
 
