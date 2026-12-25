@@ -9,7 +9,7 @@ import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
 import type { MyOpenBallot, TurnoutResponse } from "./dto.js";
 import { electionJsonOf, SMALL_ELECTORATE } from "./elections.service.js";
 import { openIssuerSecret } from "./issuer-key.js";
-import { effectiveStatus, pct, quorumOf, type Rules } from "./status.js";
+import { effectiveStatus, milestoneProgress, milestonesOf, pct, quorumOf, type Rules } from "./status.js";
 
 @Injectable()
 export class VotingService {
@@ -202,6 +202,12 @@ export class VotingService {
     const hidden = e.turnoutRefreshMin < 0 && !closed;
     const small = s.electorate < SMALL_ELECTORATE;
     const q = hidden ? { quorumPct: quorumOf(e.rules as Rules, s.electorate, 0).quorumPct, quorumMet: null } : quorumOf(e.rules as Rules, s.electorate, s.voted);
+    // 마일스톤: 투표율을 감추는 동안에는 도달 여부도 알리지 않고, 인원수를 감추는 선거에서는 남은 사람 수를 알리지 않는다
+    const milestones = milestoneProgress(milestonesOf(e.rules as Rules), s.electorate, s.voted).map((m) => ({
+      percent: m.percent, ...(m.label ? { label: m.label } : {}),
+      reached: hidden ? null : m.reached,
+      ...(small || hidden ? {} : { remaining: m.remaining }),
+    }));
     return {
       ...(small ? {} : { electorate: s.electorate }),
       ...(small || hidden ? {} : { voted: s.voted }),
@@ -211,6 +217,7 @@ export class VotingService {
       status,
       closesAt: e.closesAt,
       ...(extensions > 0 ? { extensions } : {}),
+      ...(milestones.length > 0 ? { milestones } : {}),
       updatedAt: hidden ? null : s.computedAt,
     };
   }

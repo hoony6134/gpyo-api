@@ -287,6 +287,7 @@ export class TurnoutResponse {
   @ApiProperty() status!: string;
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
   @ApiPropertyOptional({ description: "투표 기간을 연장한 횟수. 연장한 적이 없으면 빠진다" }) extensions?: number;
+  @ApiPropertyOptional({ type: () => [MilestoneDto], description: "투표율 마일스톤(낮은 것부터). 두지 않았으면 빠진다. 개표를 막지 않는 표시일 뿐이다" }) milestones?: MilestoneDto[];
   @ApiProperty({ type: String, format: "date-time", nullable: true, description: "값을 계산한 시각" }) updatedAt!: Date | null;
 }
 
@@ -415,4 +416,31 @@ export class TieBreakRequest {
   @ApiProperty({ type: [Number], description: "선거관리 기구가 정한 탈락 순서(후보 번호, 0부터). 동률인 후보 가운데 앞에 적힌 후보가 먼저 탈락한다" })
   @IsArray() @ArrayMinSize(1) @ArrayMaxSize(128) @ArrayUnique() @IsInt({ each: true }) @Min(0, { each: true })
   order!: number[];
+}
+
+export class TrusteesResponse extends IdResponse {
+  @ApiProperty({ type: [String], description: "공개키를 냈지만 위원 번호가 바뀌어 다시 내야 하는 위원의 사용자 id" }) resubmit!: string[];
+}
+
+/** 초안 파기의 결과. 지운 것의 수만 알려 준다. */
+export class ElectionDeleteResponse {
+  @ApiProperty() id!: string;
+  @ApiProperty() deleted!: boolean;
+  @ApiProperty() contests!: number;
+  @ApiProperty() options!: number;
+  @ApiProperty() trustees!: number;
+  @ApiProperty({ description: "지운 위원 가운데 공개키를 냈던 사람 수" }) trusteeKeys!: number;
+  @ApiProperty({ description: "위원이 계정 보관함에 맡겨 둔 비밀키 암호문 가운데 함께 지운 수" }) keyEscrows!: number;
+  @ApiProperty({ description: "미리 떠 둔 선거인 명부의 줄 수" }) electorateEntries!: number;
+  @ApiProperty() pendingActions!: number;
+  @ApiProperty() approvals!: number;
+  @ApiProperty() eligibilityRequests!: number;
+  @ApiProperty({ description: "이 선거에만 걸려 있어 회수한 권한 수" }) revokedGrants!: number;
+}
+
+export class MilestoneDto {
+  @ApiProperty({ description: "투표율(%). 0 초과 100 이하, 소수 첫째 자리까지" }) percent!: number;
+  @ApiPropertyOptional({ description: "이름 (20자까지)" }) label?: string;
+  @ApiProperty({ type: Boolean, nullable: true, description: "도달했는지. 투표율을 아직 공개하지 않으면 null" }) reached!: boolean | null;
+  @ApiPropertyOptional({ description: "도달까지 남은 사람 수. 선거인이 30명 미만이거나 투표율을 아직 공개하지 않으면 빠진다" }) remaining?: number;
 }

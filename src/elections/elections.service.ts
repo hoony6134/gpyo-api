@@ -18,7 +18,7 @@ import { sealIssuerSecret } from "./issuer-key.js";
 import { checkOptionDetail, materialsOf } from "./materials.js";
 import { WIN_RULE_KINDS, WIN_SUBJECTS } from "./outcome.js";
 import { checkBallotSize, contestJson, orderedContest, rankedSettings } from "./ranked.js";
-import { APPROVAL_KINDS, effectiveStatus, MAX_APPROVERS, quorumOf, type Rules } from "./status.js";
+import { APPROVAL_KINDS, effectiveStatus, MAX_APPROVERS, parseMilestones, quorumOf, type Rules } from "./status.js";
 
 /** 선거인이 이보다 적으면 실시간 투표율을 고를 수 없고, 투표율 페이지에서 인원수를 감춘다 (DESIGN 8.7). */
 export const SMALL_ELECTORATE = 30;
@@ -98,6 +98,7 @@ export class ElectionsService {
       if (options.length < 2) throw badRequest("문항마다 선택지가 둘 이상 있어야 합니다.", "INVALID_CONTEST");
       const numbers = options.map((o) => o.number).filter((n) => n !== undefined);
       if (new Set(numbers).size !== numbers.length) throw badRequest("한 문항 안에서 기호가 겹칩니다.", "INVALID_CONTEST");
+      if (c.type === "RANKED" && c.winRule !== undefined) throw badRequest("순위 선택 문항의 당선 기준은 순위 설정(ranked)으로 정합니다.", "INVALID_WIN_RULE");
       if (c.type !== "RANKED" && c.ranked !== undefined) throw badRequest("순위 설정은 순위 선택 문항에만 둘 수 있습니다.", "INVALID_CONTEST");
       const ranked = c.type === "RANKED" ? rankedSettings(c.ranked, options.map((o) => o.label)) : undefined;
       return {
@@ -125,8 +126,19 @@ export class ElectionsService {
     await this.rbac.require(userId, "group.use", { type: "GROUP", id: v.groupId });
   }
 
+  /** 규칙 가운데 서버가 읽는 값의 모양을 검사한다. 마일스톤은 낮은 것부터 정리해 저장한다. */
+  private rulesOf(rules: Record<string, unknown>): Prisma.InputJsonObject {
+    if (!("milestones" in rules)) return rules as Prisma.InputJsonObject;
+    try {
+      return { ...rules, milestones: parseMilestones(rules.milestones) } as Prisma.InputJsonObject;
+    } catch (err) {
+      throw badRequest((err as Error).message, "INVALID_MILESTONES");
+    }
+  }
+
   async create(user: RequestUser, orgRef: string, body: CreateElectionRequest) {
     const org = await this.rbac.findOrg(orgRef);
+    const rules = this.rulesOf(body.rules as Record<string, unknown>);
     const opensAt = new Date(body.opensAt);
     const closesAt = new Date(body.closesAt);
     this.checkWindow(opensAt, closesAt);
@@ -136,7 +148,7 @@ export class ElectionsService {
     return this.prisma.$transaction(async (tx) => {
       const e = await tx.election.create({
         data: {
-          orgId: org.id, title: body.title, opensAt, closesAt, rules: body.rules as Prisma.InputJsonObject,
+          orgId: org.id, title: body.title, opensAt, closesAt, rules,
           groupVersionId: body.groupVersionId, categoryFilter: body.categoryFilter || null,
           turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin, ballotType: body.ballotType,
           ...(approvalRules ? { approvalRules } : {}),
@@ -150,6 +162,7 @@ export class ElectionsService {
 
   async patch(user: RequestUser, id: string, body: PatchElectionRequest) {
     const approvalRules = this.approvalRulesOf(body.approvalRules);
+    const rules = body.rules ? this.rulesOf(body.rules as Record<string, unknown>) : undefined;
     const contests = body.contests ? this.contestRows(body.contests) : null;
     const current = await this.prisma.election.findUnique({ where: { id }, select: { orgId: true } });
     if (!current) throw notFound("선거를 찾을 수 없습니다.");
@@ -172,7 +185,7 @@ export class ElectionsService {
         where: { id },
         data: {
           title: body.title, opensAt, closesAt,
-          rules: body.rules as Prisma.InputJsonObject | undefined,
+          rules,
           groupVersionId: body.groupVersionId,
           categoryFilter: body.categoryFilter === undefined ? undefined : body.categoryFilter || null,
           turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin,
@@ -196,10 +209,68 @@ export class ElectionsService {
     return this.prisma.$transaction(async (tx) => {
       const e = await this.lock(tx, id);
       if (e.status !== "DRAFT") throw notDraft();
-      await tx.trustee.deleteMany({ where: { electionId: id } });
-      await tx.trustee.createMany({ data: userIds.map((userId, index) => ({ electionId: id, userId, index })) });
-      await this.audit.append({ actorId: user.id, action: "election.trustees.set", resourceType: "ELECTION", resourceId: id, detail: { userIds } }, tx);
-      return { id, status: "DRAFT" };
+      // 낸 공개키는 그 위원의 번호에 묶여 있다(증명의 문맥이 선거와 번호). 같은 사람이 같은 번호로 남으면 키를 그대로 두고,
+      // 빠진 사람의 키는 지우고, 번호가 바뀐 사람은 다시 내야 한다. 선거의 암호화 키는 확정할 때 그때의 위원 키를 곱해 정하므로
+      // 초안에서는 위원마다 따로 바꿔도 된다.
+      const before = await tx.trustee.findMany({ where: { electionId: id } });
+      const kept = before.filter((t) => userIds[t.index] === t.userId);
+      const keptIds = new Set(kept.map((t) => t.userId));
+      const resubmit = before.filter((t) => t.keySubmittedAt && !keptIds.has(t.userId) && userIds.includes(t.userId)).map((t) => t.userId);
+      await tx.trustee.deleteMany({ where: { electionId: id, id: { notIn: kept.map((t) => t.id) } } });
+      await tx.trustee.createMany({
+        data: userIds.flatMap((userId, index) => (keptIds.has(userId) ? [] : [{ electionId: id, userId, index }])),
+      });
+      await this.audit.append({
+        actorId: user.id, action: "election.trustees.set", resourceType: "ELECTION", resourceId: id,
+        detail: { userIds, keysKept: kept.filter((t) => t.keySubmittedAt).length, keysDropped: before.filter((t) => t.keySubmittedAt && !keptIds.has(t.userId)).length },
+      }, tx);
+      return { id, status: "DRAFT", resubmit };
+    });
+  }
+
+  /**
+   * 초안 파기. 확정하기 전의 초안만 지울 수 있고, 위원이 공개키를 냈든 안 냈든 상관없다.
+   * 초안은 투표함에 등록된 적이 없고(등록은 확정할 때 한다) 선거인에게 보인 적도 없어서, 딸린 것을 모두 지운다:
+   * 문항과 선택지, 위원과 낸 공개키, 미리 떠 둔 명부, 승인 요청, 이 선거에만 건 권한(회수). 감사 로그에는 수만 남긴다.
+   */
+  async remove(user: RequestUser, id: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const e = await this.lock(tx, id);
+      if (e.status !== "DRAFT") throw conflict("ELECTION_NOT_DRAFT", "확정한 선거는 파기할 수 없습니다. 취소나 무효 처리를 써 주세요.");
+      // 확정한 적이 있으면 투표함에 등록됐을 수 있다. 초안에는 없어야 하는 값이다.
+      if (e.frozenAt !== null) throw conflict("ELECTION_NOT_DRAFT", "확정한 적이 있는 선거는 파기할 수 없습니다.");
+      const now = this.clock.now();
+      const where = { electionId: id };
+      const trustees = await tx.trustee.findMany({ where, select: { keySubmittedAt: true } });
+      const approvals = await tx.approval.deleteMany({ where: { action: where } });
+      const requests = await tx.eligibilityRequest.deleteMany({ where });
+      const counts = {
+        options: (await tx.option.deleteMany({ where: { contest: where } })).count,
+        contests: (await tx.contest.deleteMany({ where })).count,
+        trustees: trustees.length,
+        trusteeKeys: trustees.filter((t) => t.keySubmittedAt).length,
+        // 위원이 계정 보관함에 맡긴 비밀키 암호문. 위원 행을 지울 때 함께 지워진다(ON DELETE CASCADE)
+        keyEscrows: await tx.trusteeKeyEscrow.count({ where }),
+        electorateEntries: (await tx.electorateEntry.deleteMany({ where })).count,
+        pendingActions: (await tx.pendingAction.deleteMany({ where })).count,
+        approvals: approvals.count,
+        eligibilityRequests: requests.count,
+        revokedGrants: (await tx.grant.updateMany({ where: { resourceType: "ELECTION", resourceId: id, revokedAt: null }, data: { revokedAt: now } })).count,
+      };
+      await tx.trustee.deleteMany({ where });
+      await tx.turnoutSnapshot.deleteMany({ where });
+      await tx.extension.deleteMany({ where });
+      await tx.objection.deleteMany({ where });
+      await tx.issuerKey.deleteMany({ where });
+      await tx.tallyProgress.deleteMany({ where });
+      await tx.election.updateMany({ where: { parentElectionId: id }, data: { parentElectionId: null } });
+      await tx.election.delete({ where: { id } });
+      await this.audit.append({ actorId: user.id, action: "election.delete", resourceType: "ELECTION", resourceId: id, detail: { orgId: e.orgId, ...counts } }, tx);
+      return { id, deleted: true, ...counts };
+    }).catch((err: unknown) => {
+      // 아직 모르는 기록이 이 초안에 걸려 있으면 지우지 않는다
+      if (isForeignKeyViolation(err)) throw conflict("DRAFT_HAS_RECORDS", "이 초안에 딸린 기록이 남아 있어 파기할 수 없습니다.");
+      throw err;
     });
   }
 
@@ -255,6 +326,8 @@ export class ElectionsService {
 
       // 기명투표는 표를 암호화하지 않으므로 개표 위원도, 발급 키도, 투표함도 쓰지 않는다.
       const open = e.ballotType === "OPEN";
+      // 순위 선택은 암호화한 표의 조합으로만 센다. 기명투표와 함께 쓸 수 없다.
+      if (open && contests.some((c) => c.type === "RANKED")) throw unprocessable("NOT_SUPPORTED", "기명투표에서는 순위 선택 문항을 쓸 수 없습니다. 문항 유형이나 투표 방식을 바꿔 주세요.");
       const trustees = open ? [] : await tx.trustee.findMany({ where: { electionId: id }, orderBy: { index: "asc" } });
       if (!open) {
         if (trustees.length === 0) throw unprocessable("NO_TRUSTEES", "개표 위원을 지정해 주세요.");

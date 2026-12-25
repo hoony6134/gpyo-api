@@ -1,11 +1,11 @@
-import { Body, Controller, Get, HttpCode, Param, Patch, Post, Put, Res } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Res } from "@nestjs/common";
 import { ApiBearerAuth, ApiOkResponse, ApiTags } from "@nestjs/swagger";
 import type { Response } from "express";
 import { CurrentUser, Public, RequirePerm, type RequestUser } from "../auth/decorators.js";
 import {
-  CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, IdResponse, MyOpenBallot, OpenBallotBody, OpenBallotList,
+  CreateElectionRequest, ElectionAdminView, ElectionDeleteResponse, ElectionDetail, ElectionListItem, IdResponse, MyOpenBallot, OpenBallotBody, OpenBallotList,
   PatchElectionRequest, ReleaseResponse, ResultResponse, TallyResponse, TieBreakRequest, TokenRequest, TokenResponse, TrusteeKeyRequest, TrusteesRequest,
-  TurnoutResponse,
+  TrusteesResponse, TurnoutResponse,
 } from "./dto.js";
 import { ElectionsService } from "./elections.service.js";
 import { TallyService } from "./tally.service.js";
@@ -93,10 +93,25 @@ export class ElectionAdminController {
     return this.elections.patch(user, id, body);
   }
 
+  /**
+   * 초안 파기. 확정하기 전에만 되고(그 뒤에는 409 ELECTION_NOT_DRAFT), 위원이 공개키를 냈는지와 상관없다.
+   * 문항, 위원과 낸 공개키, 미리 떠 둔 명부, 승인 요청을 함께 지우고 이 선거에만 건 권한을 회수한다.
+   */
+  @Delete("elections/:id")
+  @RequirePerm("election.cancel", "ELECTION", "id")
+  @ApiOkResponse({ type: ElectionDeleteResponse })
+  remove(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<ElectionDeleteResponse> {
+    return this.elections.remove(user, id);
+  }
+
+  /**
+   * 개표 위원 지정. 순서가 위원 번호다. 같은 사람이 같은 번호로 남으면 낸 공개키를 그대로 두고,
+   * 빠진 사람의 키는 지운다. 번호가 바뀐 사람은 키를 다시 내야 하고, 그 사람들이 resubmit 에 담겨 온다.
+   */
   @Put("elections/:id/trustees")
   @RequirePerm("election.edit", "ELECTION", "id")
-  @ApiOkResponse({ type: IdResponse })
-  trustees(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: TrusteesRequest): Promise<IdResponse> {
+  @ApiOkResponse({ type: TrusteesResponse })
+  trustees(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: TrusteesRequest): Promise<TrusteesResponse> {
     return this.elections.setTrustees(user, id, body.userIds);
   }
 

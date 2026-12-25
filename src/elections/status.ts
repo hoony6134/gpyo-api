@@ -28,6 +28,8 @@ export type Rules = {
   abstain?: boolean;
   /** 투표자 명단 추출. whileOpen 이면 투표 중에도 뽑을 수 있다(기본은 마감 후에만) */
   voterList?: { enabled?: boolean; whileOpen?: boolean };
+  /** 투표율 마일스톤. 보여 주기만 하고 개표를 막지 않는다 */
+  milestones?: unknown;
   [k: string]: unknown;
 };
 
@@ -38,6 +40,57 @@ export function quorumOf(rules: Rules, electorate: number, voted: number): { quo
   const lhs = voted * 100;
   const rhs = q.turnoutPct * electorate;
   return { quorumPct: q.turnoutPct, quorumMet: electorate > 0 && (q.strict ? lhs > rhs : lhs >= rhs) };
+}
+
+/** 마일스톤: 투표율이 어디까지 왔는지 보여 주는 표시. 개표나 공표를 막지 않는다. */
+export type Milestone = { percent: number; label?: string };
+export const MAX_MILESTONES = 5;
+export const MILESTONE_LABEL_MAX = 20;
+
+/**
+ * 설정에 적힌 마일스톤을 검사해 낮은 것부터 돌려준다. 잘못됐으면 무엇이 잘못됐는지 문장으로 던진다(호출한 쪽이 400 으로 바꾼다).
+ * 퍼센트는 0 초과 100 이하이고 소수 첫째 자리까지, 서로 달라야 하고, 이름은 20자까지, 모두 5개까지.
+ */
+export function parseMilestones(raw: unknown): Milestone[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new Error("마일스톤은 목록이어야 합니다.");
+  if (raw.length > MAX_MILESTONES) throw new Error(`마일스톤은 ${MAX_MILESTONES}개까지 둘 수 있습니다.`);
+  const out: Milestone[] = [];
+  for (const m of raw as { percent?: unknown; label?: unknown }[]) {
+    const p = m?.percent;
+    if (typeof p !== "number" || !Number.isFinite(p) || p <= 0 || p > 100 || Math.abs(p * 10 - Math.round(p * 10)) > 1e-9)
+      throw new Error("마일스톤의 투표율은 0보다 크고 100 이하이며, 소수 첫째 자리까지 적을 수 있습니다.");
+    const percent = Math.round(p * 10) / 10;
+    if (out.some((x) => x.percent === percent)) throw new Error("같은 투표율의 마일스톤이 두 번 있습니다.");
+    if (m.label !== undefined && m.label !== null && typeof m.label !== "string") throw new Error("마일스톤의 이름은 글자여야 합니다.");
+    const label = typeof m.label === "string" ? m.label.trim() : "";
+    if ([...label].length > MILESTONE_LABEL_MAX) throw new Error(`마일스톤의 이름은 ${MILESTONE_LABEL_MAX}자까지 적을 수 있습니다.`);
+    out.push(label ? { percent, label } : { percent });
+  }
+  return out.sort((a, b) => a.percent - b.percent);
+}
+
+/** 저장된 설정에서 마일스톤을 읽는다. 저장할 때 검사했으므로 잘못된 값이면 없는 것으로 본다. */
+export function milestonesOf(rules: Rules): Milestone[] {
+  try {
+    return parseMilestones(rules.milestones);
+  } catch {
+    return [];
+  }
+}
+
+export type MilestoneProgress = Milestone & { reached: boolean; remaining: number };
+
+/**
+ * 마일스톤마다 도달했는지와 도달까지 남은 사람 수.
+ * 개표 기준(quorumOf)과 같은 셈법이다: 정수로 견주고, "이상"이면 도달. 남은 수는 그 투표율이 되는 가장 적은 사람 수에서 뺀다.
+ */
+export function milestoneProgress(milestones: Milestone[], electorate: number, voted: number): MilestoneProgress[] {
+  return milestones.map((m) => {
+    const tenths = Math.round(m.percent * 10);
+    const needed = Math.ceil((tenths * electorate) / 1000);
+    return { ...m, reached: electorate > 0 && voted * 1000 >= tenths * electorate, remaining: Math.max(0, needed - voted) };
+  });
 }
 
 /** 소수 첫째 자리까지의 백분율 */
