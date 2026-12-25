@@ -14,10 +14,12 @@ import { TallyService } from "./elections/tally.service.js";
 import { VotingService } from "./elections/voting.service.js";
 import { AdminController } from "./rbac/admin.controller.js";
 import { RbacService } from "./rbac/rbac.service.js";
+import { RequestsController } from "./requests/requests.controller.js";
+import { RequestsService } from "./requests/requests.service.js";
 import { RostersController } from "./rosters/rosters.controller.js";
 
 @Module({
-  controllers: [AuthController, AdminController, RostersController, VoterController, ElectionAdminController],
+  controllers: [AuthController, AdminController, RostersController, VoterController, ElectionAdminController, RequestsController],
   providers: [
     { provide: AppConfig, useFactory: () => loadConfig() },
     { provide: BoxClient, useClass: HttpBoxClient },
@@ -30,6 +32,7 @@ import { RostersController } from "./rosters/rosters.controller.js";
     ElectionsService,
     VotingService,
     TallyService,
+    RequestsService,
   ],
 })
 export class AppModule {}
