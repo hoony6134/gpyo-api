@@ -42,14 +42,26 @@ export class FakeBox extends BoxClient {
   /** 부분 복호화를 낸 위원 번호 */
   readonly decrypted = new Map<string, Set<number>>();
   failNextRegister = false;
+  /** 개표 기준 확인을 기다리며 복호화 제출을 막아 둔 선거 */
+  readonly held = new Set<string>();
+  readonly released: string[] = [];
+  readonly sealed: string[] = [];
 
   async registerElection(id: string, body: BoxRegistration): Promise<void> {
     if (this.failNextRegister) {
       this.failNextRegister = false;
       throw new ApiError(502, "BOX_UNAVAILABLE", "투표함 서비스에 연결할 수 없습니다.");
     }
+    if (!this.registered.has(id) && body.holdDecryptions) this.held.add(id);
     this.registered.set(id, structuredClone(body));
     if (!this.boards.has(id)) this.boards.set(id, { format: "gpyo-board/v1", election: body.election, entries: [], tally: null });
+  }
+  async releaseDecryptions(id: string): Promise<void> {
+    this.held.delete(id);
+    this.released.push(id);
+  }
+  async seal(id: string): Promise<void> {
+    this.sealed.push(id);
   }
   async getHead(id: string): Promise<BoxHead | null> {
     const b = this.boards.get(id);
@@ -202,6 +214,8 @@ export type ElectionOpts = {
   opensInMs?: number;
   durationMs?: number;
   name?: string;
+  ballotType?: "SECRET" | "OPEN";
+  approvalRules?: Record<string, unknown>;
 };
 
 let seq = 0;
@@ -231,7 +245,8 @@ export async function setupDraft(ctx: Ctx, org: Org, o: ElectionOpts = {}): Prom
       ...(o.categoryFilter ? { categoryFilter: o.categoryFilter } : {}),
       turnoutVisibility: o.turnoutVisibility ?? "NONE",
       turnoutRefreshMin: o.turnoutRefreshMin ?? 10,
-      ballotType: "SECRET",
+      ballotType: o.ballotType ?? "SECRET",
+      ...(o.approvalRules ? { approvalRules: o.approvalRules } : {}),
     },
   });
   if (el.status !== 201) throw new Error(`election: ${JSON.stringify(el.body)}`);
@@ -253,6 +268,14 @@ export async function freeze(ctx: Ctx, org: Org, d: Draft): Promise<ElectionJson
   const r = await ctx.call("POST", `/elections/${d.electionId}/freeze`, { token: org.orgAdmin.token });
   if (r.status !== 200) throw new Error(`freeze: ${JSON.stringify(r.body)}`);
   return ctx.box.registered.get(d.electionId)!.election;
+}
+
+/** 조직 관리자가 조직 범위의 역할을 준 사용자 (다자 승인의 두 번째·세 번째 관리자 등) */
+export async function member(ctx: Ctx, org: Org, n: number, role = "ELECTION_ADMIN", name = `관리자${n}`): Promise<{ token: string; id: string }> {
+  const u = await ctx.login(sid(n), name);
+  const g = await ctx.call("POST", "/grants", { token: org.orgAdmin.token, body: { userId: u.id, role, resourceType: "ORGANIZATION", resourceId: org.orgId } });
+  if (g.status !== 201) throw new Error(`grant: ${JSON.stringify(g.body)}`);
+  return u;
 }
 
 /** 유권자의 브라우저가 하는 일: 토큰을 뽑아 가리고, 발급받아 가림을 벗긴다 */

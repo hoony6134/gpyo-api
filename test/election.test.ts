@@ -36,7 +36,14 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
     const r = await ctx.call("PATCH", E(), { token: t, body: { closesAt: past } });
     assert.equal(r.status, 400);
     assert.equal(r.body.code, "INVALID_WINDOW");
-    assert.equal((await ctx.call("PATCH", E(), { token: t, body: { ballotType: "OPEN" } })).body.code, "NOT_SUPPORTED");
+    // 기명투표는 이제 받는다(open-ballot.test.ts). 모르는 투표 방식과 잘못된 승인 설정·판정 기준은 거부한다.
+    assert.equal((await ctx.call("PATCH", E(), { token: t, body: { ballotType: "PUBLIC" } })).status, 400);
+    assert.equal((await ctx.call("PATCH", E(), { token: t, body: { approvalRules: { EXTEND: 9 } } })).body.code, "INVALID_APPROVAL_RULES");
+    assert.equal((await ctx.call("PATCH", E(), { token: t, body: { approvalRules: { NOPE: 2 } } })).body.code, "INVALID_APPROVAL_RULES");
+    assert.equal(
+      (await ctx.call("PATCH", E(), { token: t, body: { contests: [{ title: "안건", type: "YES_NO", winRule: { kind: "COIN_TOSS" } }] } })).body.code,
+      "INVALID_WIN_RULE",
+    );
     assert.equal((await ctx.call("PATCH", E(), { token: t, body: { contests: [{ title: "순위", type: "RANKED" }] } })).status, 400);
     assert.equal((await ctx.call("PATCH", E(), { token: t, body: { contests: [{ title: "하나뿐", type: "SINGLE", options: [{ label: "a" }] }] } })).status, 400);
     // 선거인이 아닌 일반 사용자는 고칠 수 없다

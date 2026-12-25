@@ -112,8 +112,15 @@ export class CreateElectionRequest {
   @IsInt() @Min(-1) @Max(1440)
   turnoutRefreshMin!: number;
 
-  @ApiProperty({ enum: BallotType, description: "v0 에서는 SECRET 만" }) @IsEnum(BallotType)
+  @ApiProperty({ enum: BallotType, description: "SECRET: 비밀투표(투표함·암호화), OPEN: 기명투표(누가 무엇을 골랐는지 기록)" }) @IsEnum(BallotType)
   ballotType!: BallotType;
+
+  @ApiPropertyOptional({
+    type: Object,
+    description: "행위별 승인자 수(1 = 단독 처리, 최대 5). 키: MANUAL_APPROVAL, ROSTER_CHANGE_AFTER_FREEZE, EXTEND, EARLY_CLOSE, CANCEL, CLOSE_UNOPENED, INVALIDATE, EXPORT_VOTER_LIST. countProposer: 발의자를 승인자 수에 넣을지(기본 false)",
+  })
+  @IsOptional() @IsObject()
+  approvalRules?: Record<string, unknown>;
 }
 
 export class PatchElectionRequest {
@@ -148,6 +155,9 @@ export class PatchElectionRequest {
 
   @ApiPropertyOptional({ enum: BallotType }) @IsOptional() @IsEnum(BallotType)
   ballotType?: BallotType;
+
+  @ApiPropertyOptional({ type: Object, description: "주면 다자 승인 설정 전체를 바꾼다" }) @IsOptional() @IsObject()
+  approvalRules?: Record<string, unknown>;
 }
 
 export class TrusteesRequest {
@@ -192,7 +202,7 @@ export class ElectionListItem {
   @ApiProperty() id!: string;
   @ApiProperty() title!: string;
   @ApiProperty({ type: ElectionOrgDto, description: "선거를 연 단체" }) org!: ElectionOrgDto;
-  @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED"] }) status!: string;
+  @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED", "CLOSED_UNOPENED", "CANCELLED", "INVALIDATED"] }) status!: string;
   @ApiProperty({ format: "date-time" }) opensAt!: Date;
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
   @ApiProperty() eligible!: boolean;
@@ -239,19 +249,31 @@ export class VoterContestDto {
   @ApiProperty({ type: [VoterOptionDto], description: "ElectionJson.contests[].options 와 같은 순서" }) options!: VoterOptionDto[];
 }
 
+export class ExtensionDto {
+  @ApiProperty({ description: "몇 번째 연장인지 (1부터)" }) round!: number;
+  @ApiProperty({ format: "date-time", description: "연장 전의 종료 시각" }) previousClosesAt!: Date;
+  @ApiProperty({ format: "date-time", description: "연장한 종료 시각" }) closesAt!: Date;
+  @ApiProperty({ type: String, nullable: true }) reason!: string | null;
+  @ApiProperty({ format: "date-time", description: "연장을 확정한 시각" }) decidedAt!: Date;
+}
+
 export class ElectionDetail {
   @ApiProperty() id!: string;
   @ApiProperty() title!: string;
   @ApiProperty({ type: ElectionOrgDto, description: "선거를 연 단체" }) org!: ElectionOrgDto;
   @ApiProperty({ type: Object, nullable: true, description: "gpyo-crypto 의 ElectionJson. 확정 전에는 null" }) election!: unknown;
   @ApiProperty({ type: [VoterContestDto], description: "문항과 선택지, 선택지별 참고 자료. 초안에서도 온다" }) contests!: VoterContestDto[];
-  @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED"] }) status!: string;
+  @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED", "CLOSED_UNOPENED", "CANCELLED", "INVALIDATED"] }) status!: string;
   @ApiProperty({ format: "date-time" }) opensAt!: Date;
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
   @ApiProperty({ description: "투표함(gpyo-box) 주소" }) boxUrl!: string;
   @ApiProperty({ type: Object }) rules!: unknown;
   @ApiProperty({ enum: TurnoutVisibility }) turnoutVisibility!: TurnoutVisibility;
   @ApiProperty() turnoutRefreshMin!: number;
+  @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
+  @ApiProperty({ type: [ExtensionDto], description: "연장 이력. 연장한 적이 없으면 빈 배열" }) extensions!: ExtensionDto[];
+  @ApiProperty({ type: String, format: "date-time", nullable: true, description: "취소·미개표 종결·무효 처리한 시각" }) endedAt!: Date | null;
+  @ApiProperty({ type: String, nullable: true, description: "그 사유" }) endedReason!: string | null;
   @ApiProperty({ type: MeInElection }) me!: MeInElection;
 }
 
@@ -263,6 +285,7 @@ export class TurnoutResponse {
   @ApiProperty({ type: Boolean, nullable: true }) quorumMet!: boolean | null;
   @ApiProperty() status!: string;
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
+  @ApiPropertyOptional({ description: "투표 기간을 연장한 횟수. 연장한 적이 없으면 빠진다" }) extensions?: number;
   @ApiProperty({ type: String, format: "date-time", nullable: true, description: "값을 계산한 시각" }) updatedAt!: Date | null;
 }
 
@@ -310,25 +333,59 @@ export class ElectionAdminView {
   @ApiProperty({ type: Number, nullable: true, description: "boxBallots 와 같은 값" }) ballots!: number | null;
   @ApiProperty({ type: String, nullable: true, description: "투표함이 알려 준 상태. TALLIED 면 위원 전원이 복호화를 냈다는 뜻" }) boxStatus!: string | null;
   @ApiProperty({ type: [TrusteeStatusDto] }) trustees!: TrusteeStatusDto[];
+  @ApiProperty({ type: Object, description: "행위별 승인자 수" }) approvalRules!: unknown;
+  @ApiProperty({ type: [ExtensionDto] }) extensions!: ExtensionDto[];
+  @ApiProperty({ type: String, format: "date-time", nullable: true }) endedAt!: Date | null;
+  @ApiProperty({ type: String, nullable: true }) endedReason!: string | null;
+  @ApiProperty({ type: String, format: "date-time", nullable: true, description: "개표 기준 충족을 확인해 복호화 제출을 연 시각" }) tallyReleasedAt!: Date | null;
+  @ApiProperty({ type: Number, nullable: true, description: "확정 뒤 제외한 선거인 수" }) excluded!: number | null;
+  @ApiProperty({ type: Number, nullable: true, description: "개표 기준(%). 없으면 null" }) quorumPct!: number | null;
+  @ApiProperty({ type: Boolean, nullable: true, description: "지금 투표율이 개표 기준을 넘었는지. 기준이 없거나 확정 전이면 null" }) quorumMet!: boolean | null;
 }
 
 export class ResultResponse {
-  @ApiProperty({
-    type: "array", items: { type: "array", items: { type: "number" } },
-    description: "[문항][칸] 득표. 칸은 단일 선택·찬반이면 선택지, 순위 선택이면 순위 조합이다(조합의 순서는 outcome.contests[k].ranked.tuples)",
-  })
-  counts!: number[][];
-
-  @ApiProperty({
-    type: Object,
-    description: "{ turnoutPct, quorum, contests[] }. 순위 선택 문항은 contests[k].type 이 \"ranked\" 이고 contests[k].ranked 에 단계별 탈락·이양 결과가 있다",
-  })
-  outcome!: unknown;
-  @ApiProperty() electorate!: number;
-  @ApiProperty() issued!: number;
-  @ApiProperty() ballots!: number;
-  @ApiProperty() boardHeadHash!: string;
+  @ApiProperty({ enum: ["PUBLISHED", "CLOSED_UNOPENED", "CANCELLED", "INVALIDATED"], description: "PUBLISHED 가 아니면 개표 결과가 아니라 종결 공고다" }) status!: string;
+  @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
+  @ApiProperty({ type: "array", nullable: true, items: { type: "array", items: { type: "number" } }, description: "[문항][칸] 득표. 칸은 단일 선택·찬반이면 선택지, 순위 선택이면 순위 조합이다(조합의 순서는 outcome.contests[k].ranked.tuples). 표를 열지 않았으면 null" }) counts!: number[][] | null;
+  @ApiProperty({ type: Object, nullable: true, description: "투표율·개표 기준·문항별 최다 득표(contests)와 당선·가결 판정(decisions). 순위 선택 문항은 contests[k].type 이 \"ranked\" 이고 contests[k].ranked 에 단계별 탈락·이양 결과가 있다" }) outcome!: unknown;
+  @ApiProperty({ type: Number, nullable: true }) electorate!: number | null;
+  @ApiProperty({ type: Number, nullable: true }) issued!: number | null;
+  @ApiProperty({ type: Number, nullable: true }) ballots!: number | null;
+  @ApiProperty({ type: String, nullable: true }) boardHeadHash!: string | null;
   @ApiPropertyOptional({ type: String, format: "date-time", nullable: true }) publishedAt?: Date | null;
+  @ApiProperty({ type: [ExtensionDto] }) extensions!: ExtensionDto[];
+  @ApiProperty({ type: String, format: "date-time", nullable: true }) endedAt!: Date | null;
+  @ApiProperty({ type: String, nullable: true, description: "미개표 종결·취소·무효 처리의 사유" }) endedReason!: string | null;
+}
+
+export class OpenBallotBody {
+  @ApiProperty({ type: [Number], description: "문항마다 고른 선택지의 순번(0부터)" })
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(20) @IsInt({ each: true }) @Min(0, { each: true })
+  choices!: number[];
+}
+
+export class MyOpenBallot {
+  @ApiProperty({ type: [Number], nullable: true, description: "내가 낸 선택. 아직 내지 않았으면 null" }) choices!: number[] | null;
+  @ApiProperty({ type: String, format: "date-time", nullable: true }) castAt!: Date | null;
+}
+
+export class OpenBallotRow {
+  @ApiProperty() studentId!: string;
+  @ApiProperty() name!: string;
+  @ApiProperty({ type: String, nullable: true }) category!: string | null;
+  @ApiProperty({ type: [Number] }) choices!: number[];
+  @ApiProperty({ description: "확정 뒤 제외된 선거인의 표. 집계에서 뺐다" }) excluded!: boolean;
+}
+
+export class OpenBallotList {
+  @ApiProperty({ type: [VoterContestDto] }) contests!: VoterContestDto[];
+  @ApiProperty({ type: [OpenBallotRow] }) ballots!: OpenBallotRow[];
+}
+
+export class ReleaseResponse {
+  @ApiProperty() id!: string;
+  @ApiProperty() status!: string;
+  @ApiProperty({ description: "복호화 제출을 받는 상태인지" }) released!: boolean;
 }
 
 export class IdResponse {

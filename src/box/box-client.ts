@@ -4,7 +4,8 @@ import type { BoardJson, ElectionJson } from "gpyo-crypto";
 import { AppConfig } from "../common/config.js";
 import { ApiError } from "../common/errors.js";
 
-export type BoxRegistration = { election: ElectionJson; opensAt: string; closesAt: string };
+/** holdDecryptions: 개표 기준이 있는 선거는 gpyo-api 가 기준 충족을 확인해 풀어 줄 때까지 복호화 제출을 받지 않는다 (처음 등록할 때만 본다) */
+export type BoxRegistration = { election: ElectionJson; opensAt: string; closesAt: string; holdDecryptions?: boolean };
 export type BoxHead = {
   status: string;
   count: number;
@@ -17,6 +18,10 @@ export type BoxHead = {
 export abstract class BoxClient {
   /** PUT /internal/elections/:id — 등록·갱신 (서명 필요) */
   abstract registerElection(id: string, body: BoxRegistration): Promise<void>;
+  /** POST /internal/elections/:id/release — 개표 기준을 충족했으니 복호화 제출을 받아도 된다 (서명 필요) */
+  abstract releaseDecryptions(id: string): Promise<void>;
+  /** POST /internal/elections/:id/seal — 미개표 종결·취소. 표와 복호화를 더 받지 않는다 (서명 필요) */
+  abstract seal(id: string): Promise<void>;
   /** GET /v1/elections/:id — 표 수, 체인 머리, 복호화를 낸 위원. 투표함에 선거가 없으면 null */
   abstract getHead(id: string): Promise<BoxHead | null>;
   /** GET /v1/elections/:id/board?from= — 쪽으로 나눠 받아 이어 붙인 게시판 전체 */
@@ -55,15 +60,26 @@ export class HttpBoxClient extends BoxClient {
     }
   }
 
+  /** 투표함이 거절했으면 그 코드를 붙여 502 로 알린다 */
+  private async expectOk(res: Response, what: string): Promise<void> {
+    if (res.ok) return;
+    const code = await res.json().then((j) => {
+      const c = (j as { code?: unknown } | null)?.code;
+      return typeof c === "string" && /^[A-Z_]{1,40}$/.test(c) ? c : "";
+    }, () => "");
+    throw new ApiError(502, "BOX_REJECTED", `투표함이 ${what} 받지 않았습니다${code ? ` (${code})` : ""}.`);
+  }
+
   async registerElection(id: string, body: BoxRegistration): Promise<void> {
-    const res = await this.call("PUT", `/internal/elections/${encodeURIComponent(id)}`, body);
-    if (!res.ok) {
-      const code = await res.json().then((j) => {
-        const c = (j as { code?: unknown } | null)?.code;
-        return typeof c === "string" && /^[A-Z_]{1,40}$/.test(c) ? c : "";
-      }, () => "");
-      throw new ApiError(502, "BOX_REJECTED", `투표함이 선거 등록을 받지 않았습니다${code ? ` (${code})` : ""}.`);
-    }
+    await this.expectOk(await this.call("PUT", `/internal/elections/${encodeURIComponent(id)}`, body), "선거 등록을");
+  }
+
+  async releaseDecryptions(id: string): Promise<void> {
+    await this.expectOk(await this.call("POST", `/internal/elections/${encodeURIComponent(id)}/release`), "개표 요청을");
+  }
+
+  async seal(id: string): Promise<void> {
+    await this.expectOk(await this.call("POST", `/internal/elections/${encodeURIComponent(id)}/seal`), "종결 요청을");
   }
 
   async getHead(id: string): Promise<BoxHead | null> {

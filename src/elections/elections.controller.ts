@@ -3,8 +3,9 @@ import { ApiBearerAuth, ApiOkResponse, ApiTags } from "@nestjs/swagger";
 import type { Response } from "express";
 import { CurrentUser, Public, RequirePerm, type RequestUser } from "../auth/decorators.js";
 import {
-  CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, IdResponse, PatchElectionRequest, ResultResponse,
-  TallyResponse, TieBreakRequest, TokenRequest, TokenResponse, TrusteeKeyRequest, TrusteesRequest, TurnoutResponse,
+  CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, IdResponse, MyOpenBallot, OpenBallotBody, OpenBallotList,
+  PatchElectionRequest, ReleaseResponse, ResultResponse, TallyResponse, TieBreakRequest, TokenRequest, TokenResponse, TrusteeKeyRequest, TrusteesRequest,
+  TurnoutResponse,
 } from "./dto.js";
 import { ElectionsService } from "./elections.service.js";
 import { TallyService } from "./tally.service.js";
@@ -38,6 +39,23 @@ export class VoterController {
     return this.voting.issueToken(user, id, body.blinded);
   }
 
+  /** 기명투표의 표를 낸다. 재투표를 허용한 선거면 다시 내서 바꿀 수 있다. */
+  @Post("elections/:id/open-ballot")
+  @HttpCode(200)
+  @ApiBearerAuth()
+  @ApiOkResponse({ type: MyOpenBallot })
+  castOpen(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: OpenBallotBody): Promise<MyOpenBallot> {
+    return this.voting.castOpen(user, id, body.choices);
+  }
+
+  /** 내가 낸 기명 표 */
+  @Get("elections/:id/open-ballot/me")
+  @ApiBearerAuth()
+  @ApiOkResponse({ type: MyOpenBallot })
+  myOpenBallot(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<MyOpenBallot> {
+    return this.voting.myOpenBallot(user, id);
+  }
+
   /** 투표율. 공개 범위가 PUBLIC 이면 로그인 없이 볼 수 있다. */
   @Public()
   @Get("elections/:id/turnout")
@@ -46,7 +64,7 @@ export class VoterController {
     return this.voting.turnout(user, id);
   }
 
-  /** 공표된 결과. 로그인 없이 볼 수 있다. */
+  /** 공표된 결과, 또는 미개표 종결·취소·무효 처리의 공고. 로그인 없이 볼 수 있다. */
   @Public()
   @Get("elections/:id/result")
   @ApiOkResponse({ type: ResultResponse })
@@ -98,14 +116,6 @@ export class ElectionAdminController {
     return this.elections.freeze(user, id);
   }
 
-  @Post("elections/:id/close")
-  @HttpCode(200)
-  @RequirePerm("election.close", "ELECTION", "id")
-  @ApiOkResponse({ type: IdResponse })
-  close(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<IdResponse> {
-    return this.elections.close(user, id);
-  }
-
   @Get("elections/:id/admin")
   @RequirePerm("turnout.view_aggregate", "ELECTION", "id")
   @ApiOkResponse({ type: ElectionAdminView })
@@ -142,6 +152,22 @@ export class ElectionAdminController {
   @ApiOkResponse({ type: IdResponse })
   tieBreak(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: TieBreakRequest) {
     return this.tallies.tieBreak(user, id, body.contest, body.order);
+  }
+
+  /** 개표 기준 확인. 충족했으면 투표함이 복호화 제출을 받기 시작한다. 개표 권한자나 이 선거의 개표 위원이 부른다. */
+  @Post("elections/:id/tally/release")
+  @HttpCode(200)
+  @ApiOkResponse({ type: ReleaseResponse })
+  release(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<ReleaseResponse> {
+    return this.tallies.release(user, id);
+  }
+
+  /** 기명투표에서 누가 무엇을 골랐는지. 개표한 뒤에만. 볼 때마다 감사 로그에 남는다. */
+  @Get("elections/:id/open-ballots")
+  @RequirePerm("result.view_ballots", "ELECTION", "id")
+  @ApiOkResponse({ type: OpenBallotList })
+  openBallots(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<OpenBallotList> {
+    return this.tallies.openBallots(user, id);
   }
 
   @Post("elections/:id/publish")

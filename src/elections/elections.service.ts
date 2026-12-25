@@ -16,8 +16,9 @@ import type {
 } from "./dto.js";
 import { sealIssuerSecret } from "./issuer-key.js";
 import { checkOptionDetail, materialsOf } from "./materials.js";
+import { WIN_RULE_KINDS, WIN_SUBJECTS } from "./outcome.js";
 import { checkBallotSize, contestJson, orderedContest, rankedSettings } from "./ranked.js";
-import { effectiveStatus, type Rules } from "./status.js";
+import { APPROVAL_KINDS, effectiveStatus, MAX_APPROVERS, quorumOf, type Rules } from "./status.js";
 
 /** 선거인이 이보다 적으면 실시간 투표율을 고를 수 없고, 투표율 페이지에서 인원수를 감춘다 (DESIGN 8.7). */
 export const SMALL_ELECTORATE = 30;
@@ -39,6 +40,10 @@ export function orderedElectionJson(j: ElectionJson): ElectionJson {
 
 export const electionJsonOf = (e: Pick<Election, "electionJson">): ElectionJson | null =>
   e.electionJson ? orderedElectionJson(e.electionJson as unknown as ElectionJson) : null;
+
+export const extensionDto = (x: { round: number; startsAt: Date; endsAt: Date; reason: string | null; createdAt: Date }) => ({
+  round: x.round, previousClosesAt: x.startsAt, closesAt: x.endsAt, reason: x.reason, decidedAt: x.createdAt,
+});
 
 const notDraft = () => conflict("ELECTION_NOT_DRAFT", "확정된 선거는 바꿀 수 없습니다.");
 /** 명단을 확인한 뒤 저장하기 전에 그 명단이 삭제된 경우. 지워진 명단을 가리키는 선거는 만들어지지 않는다. */
@@ -70,13 +75,26 @@ export class ElectionsService {
     if (!(opensAt < closesAt)) throw badRequest("종료 시각은 시작 시각보다 뒤여야 합니다.", "INVALID_WINDOW");
   }
 
-  private checkBallotType(t: string | undefined) {
-    if (t !== undefined && t !== "SECRET") throw unprocessable("NOT_SUPPORTED", "기명투표는 아직 지원하지 않습니다.");
+  /** 행위별 승인자 수. 아는 행위에 1~5 의 정수만, countProposer 는 참·거짓만 받는다. */
+  private approvalRulesOf(raw: Record<string, unknown> | undefined): Prisma.InputJsonObject | undefined {
+    if (raw === undefined) return undefined;
+    const out: Record<string, number | boolean> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (k === "countProposer" && typeof v === "boolean") out[k] = v;
+      else if ((APPROVAL_KINDS as readonly string[]).includes(k) && typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_APPROVERS) out[k] = v;
+      else throw badRequest(`다자 승인 설정이 올바르지 않습니다: ${k.slice(0, 40)}. 승인자 수는 1명부터 ${MAX_APPROVERS}명까지입니다.`, "INVALID_APPROVAL_RULES");
+    }
+    return out;
   }
 
   private contestRows(contests: ContestInput[]) {
     const rows = contests.map((c, order) => {
       const options = c.options ?? (c.type === "YES_NO" ? [{ label: "찬성" }, { label: "반대" }] : []);
+      if (c.winRule !== undefined) {
+        const { kind, subject, ...rest } = c.winRule;
+        const ok = (WIN_RULE_KINDS as readonly unknown[]).includes(kind) && (subject === undefined || (WIN_SUBJECTS as readonly unknown[]).includes(subject));
+        if (!ok || Object.keys(rest).length > 0) throw badRequest("당선·가결 기준이 올바르지 않습니다.", "INVALID_WIN_RULE");
+      }
       if (options.length < 2) throw badRequest("문항마다 선택지가 둘 이상 있어야 합니다.", "INVALID_CONTEST");
       const numbers = options.map((o) => o.number).filter((n) => n !== undefined);
       if (new Set(numbers).size !== numbers.length) throw badRequest("한 문항 안에서 기호가 겹칩니다.", "INVALID_CONTEST");
@@ -112,7 +130,7 @@ export class ElectionsService {
     const opensAt = new Date(body.opensAt);
     const closesAt = new Date(body.closesAt);
     this.checkWindow(opensAt, closesAt);
-    this.checkBallotType(body.ballotType);
+    const approvalRules = this.approvalRulesOf(body.approvalRules);
     await this.checkGroupVersion(user.id, org.id, body.groupVersionId);
     const contests = this.contestRows(body.contests);
     return this.prisma.$transaction(async (tx) => {
@@ -120,7 +138,8 @@ export class ElectionsService {
         data: {
           orgId: org.id, title: body.title, opensAt, closesAt, rules: body.rules as Prisma.InputJsonObject,
           groupVersionId: body.groupVersionId, categoryFilter: body.categoryFilter || null,
-          turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin, ballotType: "SECRET",
+          turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin, ballotType: body.ballotType,
+          ...(approvalRules ? { approvalRules } : {}),
           createdById: user.id, contests: { create: contests },
         },
       });
@@ -130,7 +149,7 @@ export class ElectionsService {
   }
 
   async patch(user: RequestUser, id: string, body: PatchElectionRequest) {
-    this.checkBallotType(body.ballotType);
+    const approvalRules = this.approvalRulesOf(body.approvalRules);
     const contests = body.contests ? this.contestRows(body.contests) : null;
     const current = await this.prisma.election.findUnique({ where: { id }, select: { orgId: true } });
     if (!current) throw notFound("선거를 찾을 수 없습니다.");
@@ -153,6 +172,7 @@ export class ElectionsService {
           groupVersionId: body.groupVersionId,
           categoryFilter: body.categoryFilter === undefined ? undefined : body.categoryFilter || null,
           turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin,
+          ballotType: body.ballotType, approvalRules,
           ...(contests ? { contests: { create: contests } } : {}),
         },
       });
@@ -228,9 +248,13 @@ export class ElectionsService {
       const contests = await tx.contest.findMany({ where: { electionId: id }, orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } });
       if (contests.length === 0) throw unprocessable("NO_CONTESTS", "문항이 없습니다.");
 
-      const trustees = await tx.trustee.findMany({ where: { electionId: id }, orderBy: { index: "asc" } });
-      if (trustees.length === 0) throw unprocessable("NO_TRUSTEES", "개표 위원을 지정해 주세요.");
-      if (trustees.some((t) => !t.publicKey || !t.keyProof)) throw conflict("TRUSTEE_KEYS_MISSING", "개표 위원 전원이 공개키를 내야 확정할 수 있습니다.");
+      // 기명투표는 표를 암호화하지 않으므로 개표 위원도, 발급 키도, 투표함도 쓰지 않는다.
+      const open = e.ballotType === "OPEN";
+      const trustees = open ? [] : await tx.trustee.findMany({ where: { electionId: id }, orderBy: { index: "asc" } });
+      if (!open) {
+        if (trustees.length === 0) throw unprocessable("NO_TRUSTEES", "개표 위원을 지정해 주세요.");
+        if (trustees.some((t) => !t.publicKey || !t.keyProof)) throw conflict("TRUSTEE_KEYS_MISSING", "개표 위원 전원이 공개키를 내야 확정할 수 있습니다.");
+      }
 
       if (!e.groupVersionId) throw unprocessable("NO_ROSTER", "선거인 명부로 쓸 명단을 지정해 주세요.");
       const members = await tx.groupMember.findMany({
@@ -241,8 +265,19 @@ export class ElectionsService {
         throw unprocessable("TURNOUT_REALTIME_TOO_SMALL", `선거인이 ${SMALL_ELECTORATE}명 미만이면 투표율을 실시간으로 공개할 수 없습니다.`);
       }
 
-      const sk = await blindToken.generateIssuerKey(2048);
       const rules = e.rules as Rules;
+      const rosterRows = members.map((m) => ({ electionId: id, studentId: m.studentId, name: m.name, email: m.email, category: m.category, source: m.source }));
+      if (open) {
+        await tx.electorateEntry.createMany({ data: rosterRows });
+        const rosterHash = contentHash(members);
+        await tx.election.update({ where: { id }, data: { status: "FROZEN", frozenAt: now, rosterHash } });
+        await this.audit.append({
+          actorId: user.id, action: "election.freeze", resourceType: "ELECTION", resourceId: id,
+          detail: { electorate: members.length, rosterHash, groupVersionId: e.groupVersionId, ballotType: "OPEN", approvalRules: e.approvalRules as Prisma.InputJsonObject },
+        }, tx);
+        return { id, status: effectiveStatus({ ...e, status: "FROZEN" }, now) as string };
+      }
+      const sk = await blindToken.generateIssuerKey(2048);
       const election: ElectionJson = {
         id,
         title: e.title,
@@ -259,9 +294,7 @@ export class ElectionsService {
         throw unprocessable("INVALID_TRUSTEE_KEY", "개표 위원의 공개키 증명을 확인하지 못했습니다.");
       }
 
-      await tx.electorateEntry.createMany({
-        data: members.map((m) => ({ electionId: id, studentId: m.studentId, name: m.name, email: m.email, category: m.category, source: m.source })),
-      });
+      await tx.electorateEntry.createMany({ data: rosterRows });
       const rosterHash = contentHash(members);
       await tx.issuerKey.create({ data: { electionId: id, enc: sealIssuerSecret(this.config.issuerKek, id, sk.d) } });
       await tx.election.update({
@@ -272,29 +305,17 @@ export class ElectionsService {
         },
       });
       // 투표함 호출을 감사 로그보다 먼저 둔다: 감사 로그의 잠금을 쥔 채로 바깥 호출을 기다리지 않기 위해서다.
-      await this.box.registerElection(id, { election, opensAt: e.opensAt.toISOString(), closesAt: e.closesAt.toISOString() });
+      // 개표 기준이 있으면 투표함은 기준 충족을 확인받기 전까지 복호화 제출을 받지 않는다 (DESIGN 8.3: 미달이면 표를 열지 않는다)
+      const holdDecryptions = quorumOf(rules, members.length, 0).quorumPct !== null;
+      await this.box.registerElection(id, { election, opensAt: e.opensAt.toISOString(), closesAt: e.closesAt.toISOString(), ...(holdDecryptions ? { holdDecryptions } : {}) });
       await this.audit.append({
         actorId: user.id, action: "election.freeze", resourceType: "ELECTION", resourceId: id,
-        detail: { electorate: members.length, rosterHash, groupVersionId: e.groupVersionId, issuerKeyN: election.issuerKey.n, encryptionKey: h },
+        detail: {
+          electorate: members.length, rosterHash, groupVersionId: e.groupVersionId, issuerKeyN: election.issuerKey.n, encryptionKey: h,
+          approvalRules: e.approvalRules as Prisma.InputJsonObject,
+        },
       }, tx);
       return { id, status: effectiveStatus({ ...e, status: "FROZEN" }, now) as string };
-    }, TX_LONG);
-  }
-
-  /** 조기 종료. 규칙에서 허용한 선거이고 투표 중일 때만. 종료 시각을 지금으로 당기고 투표함에도 알린다. */
-  async close(user: RequestUser, id: string) {
-    return this.prisma.$transaction(async (tx) => {
-      const e = await this.lock(tx, id);
-      const now = this.clock.now();
-      if (effectiveStatus(e, now) !== "OPEN") throw conflict("ELECTION_NOT_OPEN", "투표 중인 선거만 조기 종료할 수 있습니다.");
-      if ((e.rules as Rules).allowEarlyClose !== true) throw conflict("EARLY_CLOSE_NOT_ALLOWED", "조기 종료를 허용하지 않은 선거입니다.");
-      await tx.election.update({ where: { id }, data: { closesAt: now } });
-      await this.box.registerElection(id, { election: electionJsonOf(e)!, opensAt: e.opensAt.toISOString(), closesAt: now.toISOString() });
-      await this.audit.append({
-        actorId: user.id, action: "election.close", resourceType: "ELECTION", resourceId: id,
-        detail: { previousClosesAt: e.closesAt.toISOString(), closesAt: now.toISOString() },
-      }, tx);
-      return { id, status: "CLOSED" };
     }, TX_LONG);
   }
 
@@ -348,6 +369,7 @@ export class ElectionsService {
       include: {
         contests: { orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } },
         org: { select: { name: true, verifiedAt: true } },
+        extensions: { orderBy: { round: "asc" } },
       },
     });
     if (!e) throw notFound("선거를 찾을 수 없습니다.");
@@ -372,6 +394,7 @@ export class ElectionsService {
       })),
       opensAt: e.opensAt, closesAt: e.closesAt, boxUrl: this.config.boxPublicUrl, rules: e.rules,
       turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin,
+      ballotType: e.ballotType, extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason,
       me: {
         eligible, tokenIssuedAt: entry?.tokenIssuedAt ?? null,
         trustee: trustee ? { index: trustee.index, keySubmitted: !!trustee.keySubmittedAt } : null,
@@ -387,15 +410,21 @@ export class ElectionsService {
       include: {
         contests: { orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } },
         trustees: { orderBy: { index: "asc" }, include: { user: { select: { name: true } } } },
+        extensions: { orderBy: { round: "asc" } },
       },
     });
     if (!e) throw notFound("선거를 찾을 수 없습니다.");
-    const frozen = e.status !== "DRAFT";
-    const [electorate, issued, head] = await Promise.all([
+    // 초안이었다가 취소된 선거는 명부를 굳힌 적이 없다
+    const frozen = e.frozenAt !== null;
+    const secret = e.ballotType === "SECRET";
+    const [electorate, issued, head, openBallots, excluded] = await Promise.all([
       frozen ? this.prisma.electorateEntry.count({ where: { electionId: id } }) : null,
       frozen ? this.prisma.electorateEntry.count({ where: { electionId: id, tokenIssuedAt: { not: null } } }) : null,
-      frozen ? this.box.getHead(id).catch(() => null) : null,
+      frozen && secret ? this.box.getHead(id).catch(() => null) : null,
+      frozen && !secret ? this.prisma.openBallot.count({ where: { electionId: id } }) : null,
+      frozen ? this.prisma.electorateEntry.count({ where: { electionId: id, ineligibleAt: { not: null } } }) : null,
     ]);
+    const ballots = secret ? (head?.count ?? null) : openBallots;
     const decrypted = new Set(head?.decryptions.submitted ?? []);
     return {
       id: e.id, orgId: e.orgId, title: e.title, status: effectiveStatus(e, this.clock.now()), opensAt: e.opensAt, closesAt: e.closesAt,
@@ -406,7 +435,10 @@ export class ElectionsService {
       rules: e.rules, groupVersionId: e.groupVersionId, categoryFilter: e.categoryFilter,
       turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin, ballotType: e.ballotType,
       frozenAt: e.frozenAt, rosterHash: e.rosterHash, electorate, issued,
-      boxBallots: head?.count ?? null, ballots: head?.count ?? null, boxStatus: head?.status ?? null,
+      boxBallots: head?.count ?? null, ballots, boxStatus: head?.status ?? null,
+      approvalRules: e.approvalRules, extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason,
+      tallyReleasedAt: e.tallyReleasedAt, excluded,
+      ...(electorate !== null && issued !== null ? quorumOf(e.rules as Rules, electorate, issued) : { quorumPct: quorumOf(e.rules as Rules, 0, 0).quorumPct, quorumMet: null }),
       trustees: e.trustees.map((t) => ({
         index: t.index, userId: t.userId, name: t.user.name, keySubmitted: !!t.keySubmittedAt,
         decryptionSubmitted: decrypted.has(t.index),

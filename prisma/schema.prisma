@@ -197,6 +197,7 @@ enum ElectionStatus {
   CONFIRMED
   CLOSED_UNOPENED // 미개표 종결
   CANCELLED
+  INVALIDATED // 무효 처리 (이의 인용 등)
 }
 
 enum BallotType {
@@ -256,6 +257,12 @@ model Election {
   electionJson        Json?
   createdById         String?
 
+  /// 개표 기준을 확인하고 투표함에 복호화 제출을 연 시각 (개표 기준이 있는 비밀투표만)
+  tallyReleasedAt DateTime?
+  /// 취소·미개표 종결·무효 처리한 시각과 사유. 사유는 공고에 그대로 나간다
+  endedAt         DateTime?
+  endedReason     String?
+
   // 재선거·후속 선거
   parentElectionId String?
   parent           Election?  @relation("Followup", fields: [parentElectionId], references: [id])
@@ -314,9 +321,11 @@ model Extension {
   electionId String
   election   Election @relation(fields: [electionId], references: [id])
   round      Int
-  startsAt   DateTime
-  endsAt     DateTime
+  startsAt   DateTime // 연장 전의 종료 시각
+  endsAt     DateTime // 연장한 종료 시각
   actionId   String? // 다자 승인으로 확정된 경우
+  reason     String?
+  decidedById String?
   createdAt  DateTime @default(now())
 
   @@unique([electionId, round])
@@ -471,6 +480,7 @@ enum ActionStatus {
   EXECUTED
   REJECTED
   EXPIRED
+  WITHDRAWN // 발의자가 거둠
 }
 
 /// 다자 승인이 필요한 행위. 필요한 수만큼 Approval 이 모이면 실행된다. 발의자는 세지 않는다.

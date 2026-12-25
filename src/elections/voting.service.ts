@@ -6,7 +6,7 @@ import { Clock } from "../common/clock.js";
 import { AppConfig } from "../common/config.js";
 import { badRequest, conflict, forbidden, notFound, unauthorized } from "../common/errors.js";
 import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
-import type { TurnoutResponse } from "./dto.js";
+import type { MyOpenBallot, TurnoutResponse } from "./dto.js";
 import { electionJsonOf, SMALL_ELECTORATE } from "./elections.service.js";
 import { openIssuerSecret } from "./issuer-key.js";
 import { effectiveStatus, pct, quorumOf, type Rules } from "./status.js";
@@ -46,6 +46,8 @@ export class VotingService {
       await deny("NOT_OPEN", false);
       throw conflict("ELECTION_NOT_OPEN", "지금은 투표 시간이 아닙니다.");
     }
+    // 기명투표에는 투표권(익명 토큰)이 없다
+    if (e.ballotType !== "SECRET") throw badRequest("기명투표는 투표권을 발급하지 않습니다.", "OPEN_BALLOT");
     const pub = electionJsonOf(e)!.issuerKey;
     const n = BigInt("0x" + pub.n);
     const len = Math.ceil(n.toString(2).length / 8);
@@ -75,6 +77,74 @@ export class VotingService {
       throw conflict("TOKEN_ALREADY_ISSUED", "이미 투표권을 받았습니다.");
     }
     return { blindSig };
+  }
+
+  /**
+   * 기명투표의 표를 낸다. 누가 무엇을 골랐는지 OpenBallot 에 그대로 저장한다(암호화도, 투표함도 쓰지 않는다).
+   *
+   * - 선거인이고, 투표 중이고, 기명투표인 선거에서만.
+   * - 재투표를 허용한 선거면 투표 중에 다시 내서 바꿀 수 있고 마지막 선택만 남는다. 허용하지 않았으면 두 번째는 409 ALREADY_VOTED.
+   * - 처음 낼 때 명부의 tokenIssuedAt 을 찍는다. 투표율·개표 기준은 비밀투표와 같은 방식으로 센다.
+   * - 감사 로그에는 "표가 한 건 들어왔다"만 남긴다. 선택은 적지 않는다.
+   */
+  async castOpen(user: RequestUser, electionId: string, choices: number[]): Promise<MyOpenBallot> {
+    const e = await this.prisma.election.findUnique({
+      where: { id: electionId }, include: { contests: { orderBy: { order: "asc" }, include: { _count: { select: { options: true } } } } },
+    });
+    if (!e) throw notFound("선거를 찾을 수 없습니다.");
+    const deny = (reason: string) =>
+      this.audit.append({ actorId: user.id, action: "openballot.cast.denied", resourceType: "ELECTION", resourceId: electionId, detail: { reason } });
+    const entry = user.studentId
+      ? await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId: user.studentId } } })
+      : null;
+    if (!entry || entry.ineligibleAt) {
+      await deny("NOT_ELIGIBLE");
+      throw forbidden("이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
+    }
+    if (e.ballotType !== "OPEN") throw badRequest("비밀투표는 투표함으로 표를 냅니다.", "NOT_OPEN_BALLOT");
+    const now = this.clock.now();
+    if (effectiveStatus(e, now) !== "OPEN") {
+      await deny("NOT_OPEN");
+      throw conflict("ELECTION_NOT_OPEN", "지금은 투표 시간이 아닙니다.");
+    }
+    if (choices.length !== e.contests.length || choices.some((c, k) => c >= e.contests[k]._count.options)) {
+      throw badRequest("문항마다 선택지를 하나씩 골라 주세요.", "INVALID_CHOICES");
+    }
+    const revote = (e.rules as Rules).revote === true;
+    let cast: MyOpenBallot | null;
+    try {
+      cast = await this.prisma.$transaction(async (tx) => {
+        const existing = await tx.openBallot.findUnique({ where: { electionId_userId: { electionId, userId: user.id } } });
+        if (existing && !revote) return null;
+        // 제외되지 않았고 다른 계정이 이미 쓴 행이 아닐 때만 표를 받는다
+        const claimed = await tx.electorateEntry.updateMany({
+          where: { id: entry.id, ineligibleAt: null, OR: [{ userId: null }, { userId: user.id }] },
+          data: { userId: user.id, ...(entry.tokenIssuedAt ? {} : { tokenIssuedAt: now }) },
+        });
+        if (claimed.count !== 1) throw forbidden("이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
+        if (existing) await tx.openBallot.update({ where: { id: existing.id }, data: { choices, createdAt: now } });
+        else await tx.openBallot.create({ data: { electionId, userId: user.id, choices, createdAt: now } });
+        await this.audit.append({
+          actorId: null, action: existing ? "openballot.recast" : "openballot.cast", resourceType: "ELECTION", resourceId: electionId,
+        }, tx);
+        return { choices, castAt: now };
+      });
+    } catch (err) {
+      // 같은 사람의 첫 표가 동시에 두 번 들어왔다: 먼저 들어간 것만 남는다
+      if (!isUniqueViolation(err)) throw err;
+      cast = null;
+    }
+    if (!cast) {
+      await deny("ALREADY_VOTED");
+      throw conflict("ALREADY_VOTED", "이미 투표했습니다. 이 선거는 다시 투표할 수 없습니다.");
+    }
+    return cast;
+  }
+
+  /** 내가 낸 기명 표. 본인만 본다. */
+  async myOpenBallot(user: RequestUser, electionId: string): Promise<MyOpenBallot> {
+    const b = await this.prisma.openBallot.findUnique({ where: { electionId_userId: { electionId, userId: user.id } } });
+    return { choices: (b?.choices as number[] | undefined) ?? null, castAt: b?.createdAt ?? null };
   }
 
   /**
@@ -118,6 +188,7 @@ export class VotingService {
     }
     const s = snap!;
 
+    const extensions = await this.prisma.extension.count({ where: { electionId } });
     // "마감 후에만": 마감 전에는 선거인 수만 알려 준다
     const hidden = e.turnoutRefreshMin < 0 && !closed;
     const small = s.electorate < SMALL_ELECTORATE;
@@ -130,6 +201,7 @@ export class VotingService {
       quorumMet: q.quorumMet,
       status,
       closesAt: e.closesAt,
+      ...(extensions > 0 ? { extensions } : {}),
       updatedAt: hidden ? null : s.computedAt,
     };
   }

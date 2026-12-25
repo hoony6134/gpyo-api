@@ -1,5 +1,7 @@
 import { Module } from "@nestjs/common";
 import { APP_GUARD } from "@nestjs/core";
+import { ActionsController } from "./actions/actions.controller.js";
+import { ActionsService } from "./actions/actions.service.js";
 import { AuditService } from "./audit/audit.service.js";
 import { AccessGuard } from "./auth/access.guard.js";
 import { AuthController } from "./auth/auth.controller.js";
@@ -10,6 +12,7 @@ import { AppConfig, loadConfig } from "./common/config.js";
 import { PrismaService } from "./common/prisma.service.js";
 import { ElectionAdminController, VoterController } from "./elections/elections.controller.js";
 import { ElectionsService } from "./elections/elections.service.js";
+import { LifecycleService } from "./elections/lifecycle.service.js";
 import { TallyService } from "./elections/tally.service.js";
 import { VotingService } from "./elections/voting.service.js";
 import { AdminController } from "./rbac/admin.controller.js";
@@ -23,7 +26,7 @@ import { VaultController } from "./vault/vault.controller.js";
 import { VaultService } from "./vault/vault.service.js";
 
 @Module({
-  controllers: [AuthController, AdminController, OrgQuotaController, RostersController, GroupAdminController, VoterController, ElectionAdminController, RequestsController, VaultController],
+  controllers: [AuthController, AdminController, OrgQuotaController, RostersController, GroupAdminController, VoterController, ElectionAdminController, RequestsController, VaultController, ActionsController],
   providers: [
     { provide: AppConfig, useFactory: () => loadConfig() },
     { provide: BoxClient, useClass: HttpBoxClient },
@@ -38,6 +41,8 @@ import { VaultService } from "./vault/vault.service.js";
     TallyService,
     RequestsService,
     VaultService,
+    LifecycleService,
+    ActionsService,
   ],
 })
 export class AppModule {}

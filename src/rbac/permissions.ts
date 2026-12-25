@@ -9,6 +9,8 @@ export const PERMISSIONS = [
   "election.edit",
   "election.freeze",
   "election.close",
+  "election.extend",
+  "election.cancel",
   "electorate.view",
   "electorate.upload",
   "group.manage",
@@ -17,6 +19,8 @@ export const PERMISSIONS = [
   "tally.run",
   "result.publish",
   "turnout.view_aggregate",
+  "turnout.view_names",
+  "result.view_ballots",
   "audit.view",
   "grant.manage",
 ] as const;
@@ -32,13 +36,13 @@ export const isPermission = (s: string): s is Permission => (PERMISSIONS as read
 export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
   SYSTEM_ADMIN: ["org.create", "org.verify", "org.quota", "grant.manage", "audit.view"],
   ORG_ADMIN: [
-    "election.create", "election.edit", "election.freeze", "election.close",
+    "election.create", "election.edit", "election.freeze", "election.close", "election.extend", "election.cancel",
     "electorate.view", "electorate.upload", "group.manage", "group.use", "eligibility.review",
-    "tally.run", "result.publish", "turnout.view_aggregate", "audit.view", "grant.manage",
+    "tally.run", "result.publish", "turnout.view_aggregate", "turnout.view_names", "result.view_ballots", "audit.view", "grant.manage",
   ],
   ELECTION_ADMIN: [
-    "election.edit", "election.freeze", "election.close", "group.use", "eligibility.review",
-    "tally.run", "result.publish", "turnout.view_aggregate", "audit.view",
+    "election.edit", "election.freeze", "election.close", "election.extend", "election.cancel", "group.use", "eligibility.review",
+    "tally.run", "result.publish", "turnout.view_aggregate", "turnout.view_names", "result.view_ballots", "audit.view",
   ],
   ROSTER_MANAGER: ["electorate.view", "electorate.upload", "group.manage", "group.use"],
   ELIGIBILITY_REVIEWER: ["electorate.view", "eligibility.review"],
@@ -49,5 +53,9 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
 
 /** 선거를 관리하는 사람에게만 있는 권한. 선거 목록·상세를 볼 수 있는지 판단할 때 쓴다. */
 export const ELECTION_MANAGE_PERMISSIONS: readonly Permission[] = [
-  "election.edit", "election.freeze", "election.close", "tally.run", "result.publish", "turnout.view_aggregate",
+  "election.edit", "election.freeze", "election.close", "election.extend", "election.cancel", "tally.run", "result.publish",
+  "turnout.view_aggregate", "turnout.view_names", "result.view_ballots", "eligibility.review", "grant.manage",
 ];
+
+/** 선거 하나에 걸어 줄 수 있는 역할. 조직·명단·시스템을 다루는 역할은 선거 범위에 주지 않는다. */
+export const ELECTION_SCOPE_ROLES: readonly Role[] = ["ELECTION_ADMIN", "ELIGIBILITY_REVIEWER", "OBSERVER", "AUDITOR"];
