@@ -65,6 +65,10 @@ describe("기명투표", () => {
     assert.ok(entry.tokenIssuedAt);
     assert.deepEqual((({ issued, ballots }) => ({ issued, ballots }))((await ctx.call("GET", `${E}/admin`, { token: t })).body), { issued: 1, ballots: 1 });
     assert.ok((await ctx.call("GET", E, { token: v1.token })).body.me.tokenIssuedAt);
+    // 목록에서도 기명투표인지와 투표했는지를 알 수 있다
+    const listed = (await ctx.call("GET", "/elections", { token: v1.token })).body.find((x: { id: string }) => x.id === d.electionId);
+    assert.equal(listed.ballotType, "OPEN");
+    assert.ok(listed.tokenIssuedAt);
 
     // 감사 로그에는 누가 무엇을 골랐는지 없다
     const log = await ctx.prisma.auditLog.findMany({ where: { resourceId: d.electionId, action: "openballot.cast" } });

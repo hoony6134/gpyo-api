@@ -355,7 +355,7 @@ export class ElectionsService {
       },
     });
     return elections.map((e) => ({
-      id: e.id, title: e.title, status: effectiveStatus(e, now), opensAt: e.opensAt, closesAt: e.closesAt,
+      id: e.id, title: e.title, status: effectiveStatus(e, now), opensAt: e.opensAt, closesAt: e.closesAt, ballotType: e.ballotType,
       org: { name: e.org.name, verified: e.org.verifiedAt !== null },
       eligible: e.electorate.length > 0, tokenIssuedAt: e.electorate[0]?.tokenIssuedAt ?? null,
       trustee: e.trustees.length > 0,

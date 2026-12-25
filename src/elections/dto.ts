@@ -205,6 +205,7 @@ export class ElectionListItem {
   @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED", "CLOSED_UNOPENED", "CANCELLED", "INVALIDATED"] }) status!: string;
   @ApiProperty({ format: "date-time" }) opensAt!: Date;
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
+  @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
   @ApiProperty() eligible!: boolean;
   @ApiProperty({ type: String, format: "date-time", nullable: true }) tokenIssuedAt!: Date | null;
   @ApiProperty({ description: "내가 이 선거의 개표 위원인지" }) trustee!: boolean;
