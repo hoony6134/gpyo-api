@@ -1,0 +1,88 @@
+/** 환경 변수로 받는 설정. 빠졌거나 형식이 틀리면 시작할 때 바로 실패한다. */
+export class AppConfig {
+  databaseUrl!: string;
+  port!: number;
+  /** CORS 로 허용할 출처 (gpyo-web) */
+  webOrigins!: string[];
+  authMode!: "oidc" | "dev";
+  oidc!: {
+    issuer: string;
+    audience: string;
+    jwksUrl: string;
+    studentIdClaim: string;
+    studentIdVerifiedClaim: string;
+    nameClaim: string;
+    emailClaim: string;
+  } | null;
+  sessionSecret!: Uint8Array;
+  sessionTtlMin!: number;
+  /** 처음 로그인할 때 SYSTEM_ADMIN 을 받는 OIDC sub */
+  systemAdminSubs!: Set<string>;
+  undergradRegex!: RegExp;
+  /** 발급 키 비밀 지수를 감싸는 AES-256-GCM 키 (32바이트) */
+  issuerKek!: Uint8Array;
+  /** gpyo-api 가 투표함을 부를 때 쓰는 주소 */
+  boxUrl!: string;
+  /** 브라우저에 알려 주는 투표함 주소 */
+  boxPublicUrl!: string;
+  /** 내부 호출 서명용 Ed25519 비밀키 (32바이트) */
+  boxSigningKey!: Uint8Array;
+}
+
+type Env = Record<string, string | undefined>;
+
+const HEX = /^[0-9a-fA-F]*$/;
+
+function hexBytes(env: Env, name: string, len: number): Uint8Array {
+  const v = (env[name] ?? "").trim();
+  if (!HEX.test(v) || v.length !== len * 2) throw new Error(`${name}: 16진 ${len * 2}자(${len}바이트)여야 합니다`);
+  return Uint8Array.from(Buffer.from(v, "hex"));
+}
+
+function required(env: Env, name: string): string {
+  const v = (env[name] ?? "").trim();
+  if (!v) throw new Error(`${name}: 설정되지 않았습니다`);
+  return v;
+}
+
+const stripSlash = (s: string) => s.replace(/\/+$/, "");
+
+export function loadConfig(env: Env = process.env): AppConfig {
+  const c = new AppConfig();
+  c.databaseUrl = required(env, "DATABASE_URL");
+  c.port = Number(env.PORT ?? 3001);
+  c.webOrigins = (env.WEB_ORIGIN ?? "").split(",").map((s) => stripSlash(s.trim())).filter(Boolean);
+
+  const mode = (env.AUTH_MODE ?? "oidc").trim();
+  if (mode !== "oidc" && mode !== "dev") throw new Error("AUTH_MODE: oidc 또는 dev 여야 합니다");
+  c.authMode = mode;
+  const hasOidc = !!(env.OIDC_ISSUER || env.OIDC_AUDIENCE || env.OIDC_JWKS_URL);
+  if (mode === "oidc" || hasOidc) {
+    c.oidc = {
+      issuer: required(env, "OIDC_ISSUER"),
+      audience: required(env, "OIDC_AUDIENCE"),
+      jwksUrl: required(env, "OIDC_JWKS_URL"),
+      studentIdClaim: env.OIDC_STUDENT_ID_CLAIM?.trim() || "student_id",
+      studentIdVerifiedClaim: env.OIDC_STUDENT_ID_VERIFIED_CLAIM?.trim() || "is_student_id_verified",
+      nameClaim: env.OIDC_NAME_CLAIM?.trim() || "name",
+      emailClaim: env.OIDC_EMAIL_CLAIM?.trim() || "email",
+    };
+  } else {
+    c.oidc = null;
+  }
+
+  const secret = required(env, "SESSION_SECRET");
+  if (secret.length < 32) throw new Error("SESSION_SECRET: 32자 이상이어야 합니다");
+  c.sessionSecret = new TextEncoder().encode(secret);
+  c.sessionTtlMin = Number(env.SESSION_TTL_MIN ?? 720);
+  if (!Number.isFinite(c.sessionTtlMin) || c.sessionTtlMin <= 0) throw new Error("SESSION_TTL_MIN: 양수여야 합니다");
+
+  c.systemAdminSubs = new Set((env.SYSTEM_ADMIN_SUBS ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+  c.undergradRegex = new RegExp(env.UNDERGRAD_REGEX?.trim() || "^20\\d{2}5\\d{3}$");
+
+  c.issuerKek = hexBytes(env, "ISSUER_KEK", 32);
+  c.boxUrl = stripSlash(required(env, "BOX_URL"));
+  c.boxPublicUrl = stripSlash(env.BOX_PUBLIC_URL?.trim() || c.boxUrl);
+  c.boxSigningKey = hexBytes(env, "BOX_SIGNING_KEY", 32);
+  return c;
+}
