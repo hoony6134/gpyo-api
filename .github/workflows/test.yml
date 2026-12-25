@@ -1,0 +1,49 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: gpyo_api_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/gpyo_api_test
+    steps:
+      # gpyo-crypto 는 아직 npm 에 올리지 않아 file:../gpyo-crypto 로 쓴다. 두 저장소를 나란히 내려받는다.
+      # (gpyo-crypto 가 비공개인 동안에는 읽기 권한이 있는 토큰을 CRYPTO_REPO_TOKEN 시크릿에 넣는다.)
+      - uses: actions/checkout@v4
+        with: { path: gpyo-api }
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/gpyo-crypto
+          path: gpyo-crypto
+          token: ${{ secrets.CRYPTO_REPO_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            gpyo-api/package-lock.json
+            gpyo-crypto/package-lock.json
+      - name: build gpyo-crypto
+        working-directory: gpyo-crypto
+        run: npm ci
+      - working-directory: gpyo-api
+        run: npm ci
+      - working-directory: gpyo-api
+        run: npm run build
+      - working-directory: gpyo-api
+        run: npm run typecheck
+      - working-directory: gpyo-api
+        run: npm run lint
+      - working-directory: gpyo-api
+        run: npm test
