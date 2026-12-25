@@ -283,6 +283,31 @@ describe("단체 만들기와 확인된 단체", () => {
     assert.equal((await ctx.prisma.user.findUniqueOrThrow({ where: { id: u.id } })).orgQuota, 15);
   });
 
+  it("단체 이름은 그 단체의 관리자가 바꾸고, 확인된 단체가 이름을 바꾸면 확인 표시가 떨어진다", async () => {
+    const u = await ctx.login(sid(18));
+    const other = await ctx.login(sid(19));
+    const mine = await ctx.call("POST", "/orgs", { token: u.token, body: { name: "밴드 동아리", slug: "band" } });
+    assert.equal((await ctx.call("PATCH", "/orgs/band", { token: other.token, body: { name: "남의 단체" } })).status, 403);
+    assert.equal((await ctx.call("PATCH", "/orgs/band", { token: u.token, body: { name: " 가 " } })).body.code, "ORG_NAME_INVALID");
+    assert.equal((await ctx.call("PATCH", "/orgs/nope", { token: u.token, body: { name: "없는 단체" } })).status, 404);
+
+    const renamed = await ctx.call("PATCH", `/orgs/${mine.body.id}`, { token: u.token, body: { name: "  지스트  밴드 " } });
+    assert.equal(renamed.status, 200);
+    assert.deepEqual(renamed.body, { id: mine.body.id, slug: "band", name: "지스트 밴드", verified: false });
+    assert.deepEqual((await audits("org.rename", u.id))[0].detail, { from: "밴드 동아리", to: "지스트 밴드", unverified: false });
+    // 같은 이름이면 기록하지 않는다
+    assert.equal((await ctx.call("PATCH", "/orgs/band", { token: u.token, body: { name: "지스트 밴드" } })).status, 200);
+    assert.equal((await audits("org.rename", u.id)).length, 1);
+
+    await ctx.call("POST", "/orgs/band/verify", { token: org.admin.token });
+    // 시스템 관리자가 바꾸면 표시가 남고, 단체 관리자가 바꾸면 떨어진다
+    assert.equal((await ctx.call("PATCH", "/orgs/band", { token: org.admin.token, body: { name: "GIST 밴드" } })).body.verified, true);
+    const again = await ctx.call("PATCH", "/orgs/band", { token: u.token, body: { name: "총학생회" } });
+    assert.deepEqual(again.body, { id: mine.body.id, slug: "band", name: "총학생회", verified: false });
+    assert.deepEqual((await audits("org.rename", u.id))[1].detail, { from: "GIST 밴드", to: "총학생회", unverified: true });
+    assert.equal((await ctx.prisma.organization.findUniqueOrThrow({ where: { id: mine.body.id } })).verifiedById, null);
+  });
+
   it("시스템 관리자 계정은 SYSTEM_ADMIN_SUBS 로 정해진다", async () => {
     // 이 시험들이 기대는 전제: ADMIN_ID 로 로그인한 사람만 시스템 범위의 권한을 가진다
     const me = await ctx.call("GET", "/me", { token: (await ctx.login(ADMIN_ID, "관리자")).token });

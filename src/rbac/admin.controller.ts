@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { Body, Controller, Delete, Get, HttpCode, Param, Post, Query } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Query } from "@nestjs/common";
 import { ApiBearerAuth, ApiOkResponse, ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
 import { Prisma, ResourceType, Role } from "@prisma/client";
 import { IsEnum, IsISO8601, IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from "class-validator";
@@ -22,6 +22,20 @@ export class CreateOrgRequest {
   @ApiProperty({ example: "하우스연합회", description: "앞뒤 공백을 뺀 2~40자" })
   @IsString() @IsNotEmpty() @MaxLength(200)
   name!: string;
+}
+
+export class RenameOrgRequest {
+  @ApiProperty({ example: "하우스연합회", description: "앞뒤 공백을 뺀 2~40자" })
+  @IsString() @IsNotEmpty() @MaxLength(200)
+  name!: string;
+}
+
+/** 단체 이름: 앞뒤 공백을 떼고 이어진 공백을 하나로. 2~40자가 아니면 400. */
+function orgName(raw: string): string {
+  const name = raw.trim().replace(/\s+/g, " ");
+  const length = [...name].length;
+  if (length < 2 || length > 40) throw badRequest("단체 이름은 2자 이상 40자 이하로 적어 주세요.", "ORG_NAME_INVALID");
+  return name;
 }
 
 export class OrgDto {
@@ -117,9 +131,7 @@ export class AdminController {
   @Post("orgs")
   @ApiOkResponse({ type: OrgDto })
   async createOrg(@CurrentUser() user: RequestUser, @Body() body: CreateOrgRequest): Promise<OrgDto> {
-    const name = body.name.trim().replace(/\s+/g, " ");
-    const length = [...name].length;
-    if (length < 2 || length > 40) throw badRequest("단체 이름은 2자 이상 40자 이하로 적어 주세요.", "ORG_NAME_INVALID");
+    const name = orgName(body.name);
     const sysadmin = await this.rbac.can(user.id, "org.create", { type: "SYSTEM", id: null });
 
     // slug 를 서버가 정할 때는 겹치면 다시 뽑는다
@@ -166,6 +178,31 @@ export class AdminController {
   async listOrgs(): Promise<OrgDto[]> {
     const orgs = await this.prisma.organization.findMany({ orderBy: { createdAt: "asc" } });
     return orgs.map(orgDto);
+  }
+
+  /**
+   * 단체 이름을 바꾼다. 그 단체의 관리자(grant.manage)가 한다.
+   * 확인된 단체가 이름을 바꾸면 확인 표시가 떨어진다(확인받은 이름으로 남을 사칭하지 못하게). 시스템 관리자가 바꾸면 그대로 둔다.
+   */
+  @Patch("orgs/:org")
+  @ApiOkResponse({ type: OrgDto })
+  async renameOrg(@CurrentUser() user: RequestUser, @Param("org") orgRef: string, @Body() body: RenameOrgRequest): Promise<OrgDto> {
+    const org = await this.rbac.findOrg(orgRef);
+    await this.rbac.require(user.id, "grant.manage", { type: "ORGANIZATION", id: org.id });
+    const name = orgName(body.name);
+    if (name === org.name) return orgDto(org);
+    const keep = !org.verifiedAt || (await this.rbac.can(user.id, "org.verify", { type: "SYSTEM", id: null }));
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.organization.update({
+        where: { id: org.id },
+        data: { name, ...(keep ? {} : { verifiedAt: null, verifiedById: null }) },
+      });
+      await this.audit.append({
+        actorId: user.id, action: "org.rename", resourceType: "ORGANIZATION", resourceId: org.id,
+        detail: { from: org.name, to: name, unverified: !keep },
+      }, tx);
+      return orgDto(updated);
+    });
   }
 
   /** "확인된 단체" 표시. 시스템 관리자만. 이미 표시돼 있으면 그대로 돌려준다. */
