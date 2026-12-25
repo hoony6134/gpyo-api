@@ -185,4 +185,18 @@ describe("기명투표", () => {
     assert.equal((await ctx.call("POST", `${E}/freeze`, { token: t })).status, 200);
     assert.equal((await ctx.call("PATCH", E, { token: t, body: { ballotType: "SECRET" } })).body.code, "ELECTION_NOT_DRAFT");
   });
+
+  it("순위 선택 문항은 기명투표로 확정할 수 없다", async () => {
+    const options = [1, 2, 3].map((n) => ({ label: `후보 ${n}`, number: n }));
+    const d = await setupDraft(ctx, org, { trustees: 0, ballotType: "OPEN", contests: [{ title: "회장단", type: "RANKED", options }] });
+    const E = `/elections/${d.electionId}`;
+    const r = await ctx.call("POST", `${E}/freeze`, { token: t });
+    assert.deepEqual([r.status, r.body.code], [422, "NOT_SUPPORTED"]);
+    // 순위 선택의 당선 기준은 순위 설정으로만 정한다
+    const bad = await ctx.call("PATCH", E, { token: t, body: { contests: [{ title: "회장단", type: "RANKED", options, winRule: { kind: "PLURALITY" } }] } });
+    assert.deepEqual([bad.status, bad.body.code], [400, "INVALID_WIN_RULE"]);
+    // 문항을 바꾸면 확정된다
+    assert.equal((await ctx.call("PATCH", E, { token: t, body: { contests: [{ title: "회장단", type: "SINGLE", options }] } })).status, 200);
+    assert.equal((await ctx.call("POST", `${E}/freeze`, { token: t })).status, 200);
+  });
 });

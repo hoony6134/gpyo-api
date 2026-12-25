@@ -212,6 +212,11 @@ describe("순위 선택: 최저 득표 동률과 선거관리 기구의 결정",
       { status: "tie", winner: null, tied: [1, 2], leading: [1, 2], tie: true, margin: 0 });
     assert.deepEqual(c.ranked.rounds, [{ tallies: [2, 1, 1], exhausted: 0, denominator: 4, eliminated: null }]);
     assert.equal(pre.body.outcome.contests[2].ranked.status, "elected");
+    // 판정(decisions)도 같은 결과를 한 줄로 적는다: 순위 선택은 탈락·이양 결과에서, 찬반은 가결 기준에서
+    const ds = pre.body.outcome.decisions;
+    assert.deepEqual([ds[0].rule, ds[0].result, ds[0].winner, ds[0].leading], ["RANKED", "TIE", null, [1, 2]]);
+    assert.deepEqual([ds[1].rule, ds[1].result, ds[1].winner], ["MAJORITY_VALID", "PASSED", 0]);
+    assert.deepEqual([ds[2].rule, ds[2].result, ds[2].winner, ds[2].votes, ds[2].needed], ["RANKED", "ELECTED", 0, 3, 3]);
   });
 
   it("선거관리 기구가 정한 탈락 순서를 넣으면 다시 계산하고, 순서는 결과와 함께 남는다", async () => {
@@ -254,6 +259,9 @@ describe("순위 선택: 최저 득표 동률과 선거관리 기구의 결정",
     const r = await ctx.call("GET", `${E()}/result`);
     const c = r.body.outcome.contests[0];
     assert.deepEqual([c.ranked.status, c.ranked.winner, c.ranked.order, c.leading, c.tie], ["elected", 0, [2, 1], [0], false]);
+    // 선거관리 기구의 결정이 들어간 뒤의 판정
+    const dec = r.body.outcome.decisions[0];
+    assert.deepEqual([dec.rule, dec.result, dec.winner, dec.leading], ["RANKED", "ELECTED", 0, [0]]);
     const again = rankedOutcome(election.contests[0], r.body.counts[0], { order: c.ranked.order });
     assert.deepEqual(again.rounds, c.ranked.rounds);
   });

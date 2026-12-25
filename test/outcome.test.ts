@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { type ContestSpec, decideContest, isAbstainOption, winRuleOf } from "../src/elections/outcome.js";
+import { type ContestSpec, decideContest, isAbstainOption, rankedDecision, winRuleOf } from "../src/elections/outcome.js";
 import { approvalsBeyondProposer, approversOf, extensionRuleOf, quorumOf } from "../src/elections/status.js";
 
 const yesNo = (winRule: unknown = null, abstain = false): ContestSpec => ({
@@ -87,6 +87,29 @@ describe("당선·가결 판정", () => {
     assert.equal(isAbstainOption({ label: "기권", number: null, detail: null }, {}), false);
     assert.equal(isAbstainOption({ label: "기권", number: 3, detail: null }, { abstain: true }), false);
     assert.equal(isAbstainOption({ label: "무효", number: null, detail: { abstain: true } }, {}), true);
+  });
+});
+
+describe("순위 선택 문항의 판정", () => {
+  const round = (tallies: (number | null)[], denominator: number) => ({ tallies, denominator });
+
+  it("당선: 마지막 단계의 득표와 과반 기준을 적는다", () => {
+    const d = rankedDecision({ status: "elected", winner: 1, tied: [], blank: 1, valid: 11, rounds: [round([4, 3, 3, 1], 11), round([4, 4, 3, null], 11), round([4, 6, null, null], 10)] }, 12);
+    assert.deepEqual(d, {
+      rule: "RANKED", subject: "CANDIDATE", cast: 12, valid: 11, abstain: 1, denominator: 10, needed: 6, leading: [1], result: "ELECTED", winner: 1, votes: 6,
+    });
+  });
+
+  it("최저 득표 동률로 멈추면 TIE 이고 당선자는 없다", () => {
+    const d = rankedDecision({ status: "tie", winner: null, tied: [1, 2], blank: 0, valid: 4, rounds: [round([2, 1, 1], 4)] }, 4);
+    assert.deepEqual([d.result, d.winner, d.leading, d.votes, d.needed], ["TIE", null, [1, 2], 2, 3]);
+  });
+
+  it("끝까지 과반이 없으면 NO_MAJORITY, 유효표가 없으면 NO_VOTES", () => {
+    const none = rankedDecision({ status: "no-majority", winner: null, tied: [], blank: 0, valid: 4, rounds: [round([2, 2, null], 4)] }, 4);
+    assert.deepEqual([none.result, none.winner, none.leading], ["NO_MAJORITY", null, [0, 1]]);
+    const empty = rankedDecision({ status: "no-majority", winner: null, tied: [], blank: 3, valid: 0, rounds: [] }, 3);
+    assert.deepEqual([empty.result, empty.winner, empty.leading, empty.abstain, empty.denominator], ["NO_VOTES", null, [], 3, null]);
   });
 });
 

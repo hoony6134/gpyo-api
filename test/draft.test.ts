@@ -58,13 +58,19 @@ describe("초안 파기와 위원 다시 지정", () => {
     const helper = await ctx.login(sid(700), "참관인");
     const grant = await ctx.call("POST", "/grants", { token: t, body: { userId: helper.id, role: "OBSERVER", resourceType: "ELECTION", resourceId: d.electionId } });
     assert.equal(grant.status, 201);
+    // 위원이 계정 보관함에 맡겨 둔 비밀키 암호문도 초안과 함께 사라져야 한다
+    const seat = await ctx.prisma.trustee.findFirstOrThrow({ where: { electionId: d.electionId, index: 0 } });
+    await ctx.prisma.trusteeKeyEscrow.create({
+      data: { trusteeId: seat.id, userId: seat.userId, electionId: d.electionId, publicKey: seat.publicKey!, phraseWrap: { v: 1, epk: "00", iv: "00", ct: "00" } },
+    });
 
     const r = await ctx.call("DELETE", E(d), { token: t });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.deepEqual(
-      { trustees: r.body.trustees, trusteeKeys: r.body.trusteeKeys, electorateEntries: r.body.electorateEntries, revokedGrants: r.body.revokedGrants },
-      { trustees: 2, trusteeKeys: 2, electorateEntries: 6, revokedGrants: 1 },
+      { trustees: r.body.trustees, trusteeKeys: r.body.trusteeKeys, keyEscrows: r.body.keyEscrows, electorateEntries: r.body.electorateEntries, revokedGrants: r.body.revokedGrants },
+      { trustees: 2, trusteeKeys: 2, keyEscrows: 1, electorateEntries: 6, revokedGrants: 1 },
     );
+    assert.equal(await ctx.prisma.trusteeKeyEscrow.count({ where: { electionId: d.electionId } }), 0);
     assert.deepEqual(await left(d), { election: 0, contests: 0, options: 0, trustees: 0, entries: 0, actions: 0 });
     assert.notEqual((await ctx.prisma.grant.findUniqueOrThrow({ where: { id: grant.body.id } })).revokedAt, null);
     assert.equal((await ctx.call("GET", "/elections", { token: helper.token })).body.some((x: { id: string }) => x.id === d.electionId), false);
@@ -73,7 +79,7 @@ describe("초안 파기와 위원 다시 지정", () => {
     const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: "election.delete", resourceId: d.electionId } });
     assert.equal(log.actorId, org.orgAdmin.id);
     assert.deepEqual(log.detail, {
-      orgId: org.orgId, options: 5, contests: 2, trustees: 2, trusteeKeys: 2, electorateEntries: 6, pendingActions: 0, approvals: 0, eligibilityRequests: 0, revokedGrants: 1,
+      orgId: org.orgId, options: 5, contests: 2, trustees: 2, trusteeKeys: 2, keyEscrows: 1, electorateEntries: 6, pendingActions: 0, approvals: 0, eligibilityRequests: 0, revokedGrants: 1,
     });
     assert.doesNotMatch(JSON.stringify(log.detail), /김지스트|20255/);
   });
