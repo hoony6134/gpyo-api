@@ -13,6 +13,7 @@ import { PrismaService } from "./common/prisma.service.js";
 import { ElectionAdminController, VoterController } from "./elections/elections.controller.js";
 import { ElectionsService } from "./elections/elections.service.js";
 import { ElectorateService } from "./elections/electorate.service.js";
+import { KeygenService } from "./elections/keygen.service.js";
 import { LifecycleService } from "./elections/lifecycle.service.js";
 import { ParticipantsController } from "./elections/participants.controller.js";
 import { ParticipantsService } from "./elections/participants.service.js";
@@ -39,6 +40,7 @@ import { VaultService } from "./vault/vault.service.js";
     AuditService,
     AuthService,
     RbacService,
+    KeygenService,
     ElectionsService,
     VotingService,
     TallyService,

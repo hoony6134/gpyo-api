@@ -1,6 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
-import { type BoardJson, genesis } from "gpyo-crypto";
+import { type BoardJson, decryptionsRequired, genesisOf, keyMode } from "gpyo-crypto";
 import { AuditService } from "../audit/audit.service.js";
 import type { RequestUser } from "../auth/decorators.js";
 import { BoxClient } from "../box/box-client.js";
@@ -183,8 +183,13 @@ export class TallyService {
     if (canonicalJson(board.election) !== canonicalJson(expected)) {
       return fail(502, "BOARD_MISMATCH", "게시판의 선거 정보가 확정할 때 등록한 것과 다릅니다.");
     }
-    if (!board.tally) throw conflict("TALLY_NOT_READY", "개표 위원 전원의 부분 복호화가 아직 모이지 않았습니다.");
-    const boardHeadHash = board.entries.length ? board.entries[board.entries.length - 1].chainHash : genesis(id);
+    const threshold = keyMode(expected).mode === "threshold";
+    if (!board.tally) {
+      throw conflict("TALLY_NOT_READY", threshold
+        ? `개표 위원 ${decryptionsRequired(expected)}명의 부분 복호화가 아직 모이지 않았습니다.`
+        : "개표 위원 전원의 부분 복호화가 아직 모이지 않았습니다.");
+    }
+    const boardHeadHash = board.entries.length ? board.entries[board.entries.length - 1].chainHash : genesisOf(expected);
 
     // 앞선 요청이 같은 게시판을 검증하다 멈췄으면 거기서 이어서 한다.
     const saved = await this.prisma.tallyProgress.findUnique({ where: { electionId: id } });
@@ -208,6 +213,11 @@ export class TallyService {
       return { id, status: "CLOSED", verifying: { verified: check.state.verified, total: check.total } };
     }
     const { counts, counted: ballots } = check;
+    // 검증을 통과한 게시판이 마감 공고에 적은 게시판과 같아야 한다: 위원들은 그 공고와 견준 게시판의 합계를 복호화했다.
+    const closing = await this.elections.closingOf(before);
+    if (closing && (closing.entries !== board.entries.length || closing.head !== boardHeadHash)) {
+      return fail(502, "BOARD_MISMATCH", "게시판이 마감 공고에 적은 기록 수나 체인 해시와 다릅니다.");
+    }
 
     return this.prisma.$transaction(async (tx) => {
       const e = await this.elections.lock(tx, id);
@@ -247,7 +257,8 @@ export class TallyService {
       await tx.election.update({ where: { id }, data: { status: "TALLIED" } });
       await this.audit.append({
         actorId: user.id, action: "election.tally", resourceType: "ELECTION", resourceId: id,
-        detail: { boardHeadHash, entries: board.entries.length, ballots, issued, electorate, counts },
+        // decryptedBy: 문턱 방식에서 조각을 낸 위원 번호 (게시판의 tally.trustees). 전원 방식에서는 전원이라 적지 않는다
+        detail: { boardHeadHash, entries: board.entries.length, ballots, issued, electorate, counts, ...(board.tally?.trustees ? { decryptedBy: board.tally.trustees } : {}) },
       }, tx);
       return { id, status: "TALLIED" };
     });

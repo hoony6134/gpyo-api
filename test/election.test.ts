@@ -113,7 +113,7 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
       { title: "회칙 개정", options: ["찬성", "반대"] },
     ]);
     assert.equal(election.allowRevote, false);
-    assert.equal(election.trustees.length, 2);
+    assert.equal(election.trustees!.length, 2);
     electionKey(election); // 위원 키 증명이 모두 맞다
 
     const e = await ctx.prisma.election.findUniqueOrThrow({ where: { id: d.electionId } });

@@ -31,7 +31,7 @@
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
     "express": "^5.3.0",
-    "gpyo-crypto": "github:hoony6134/gpyo-crypto#5f83b08ee6c91a4a4776720c8d99622136d407f6",
+    "gpyo-crypto": "github:hoony6134/gpyo-crypto#2cef4a8881e8810ed14a171640bb72fb02c5ee89",
     "iconv-lite": "^0.7.3",
     "jose": "^6.3.1",
     "multer": "^2.5.0",

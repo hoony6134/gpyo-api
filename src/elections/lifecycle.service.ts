@@ -169,7 +169,8 @@ export class LifecycleService {
         await tx.extension.create({
           data: { electionId: e.id, round, startsAt: e.closesAt, endsAt: closesAt, actionId: ctx.actionId, reason: p.reason, decidedById: ctx.actorId, createdAt: now },
         });
-        await tx.election.update({ where: { id: e.id }, data: { closesAt } });
+        // 마감한 뒤에 연장하면 표를 다시 받으므로, 적어 둔 마감 공고(기록 수와 체인 해시)는 지운다. 다시 끝난 뒤에 새로 적는다.
+        await tx.election.update({ where: { id: e.id }, data: { closesAt, closingEntries: null, closingHead: null, closingRecordedAt: null } });
         // 투표함 호출을 감사 로그보다 먼저 둔다(확정과 같은 이유). 실패하면 전부 취소된다.
         if (secret) await this.box.registerElection(e.id, { election: electionJsonOf(e)!, opensAt: e.opensAt.toISOString(), closesAt: closesAt.toISOString() });
         // 연장 전 투표율을 함께 남긴다 (DESIGN 8.3 "연장 전후 투표율과 연장 이력은 공고에 포함")

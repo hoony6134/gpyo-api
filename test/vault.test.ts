@@ -326,6 +326,11 @@ describe("개표 위원 키 보관소", () => {
     assert.equal(no.status, 409);
     assert.equal(no.body.code, "VAULT_IN_USE");
     assert.equal((await ctx.call("GET", "/me/key-vault", { token: C.token })).body.escrows.length, 1);
+    // 선거가 어떤 식으로든 끝나면 다시 비울 수 있다
+    await ctx.prisma.election.update({ where: { id: d3.electionId }, data: { status: "CANCELLED" } });
+    const yes = await ctx.call("DELETE", "/me/key-vault", { token: C.token });
+    assert.equal(yes.status, 200);
+    assert.deepEqual(yes.body.escrows, []);
   });
 
   it("위원을 다시 지정하면 보관분도 지워진다", async () => {

@@ -22,6 +22,10 @@ const phraseOf = (e: TrusteeKeyEscrow) => e.phraseWrap as unknown as PhraseWrap;
  * 개표 위원의 키 보관소. 서버는 암호문과 잠금 수단의 공개 정보만 받아 두고, 본인에게만 돌려준다.
  * 지키는 것: 맡겨 둔 보관분은 언제나 지금 등록된 수단 전부로 감싸져 있다(수단을 바꾸는 요청은 보관분 전부를 함께 바꿔야 받는다).
  */
+/** 초안이면 새 키를 내면 되고, 개표를 마쳤거나 어떤 식으로든 끝난 선거면 키를 더 쓰지 않는다. 그 사이의 선거만 키가 꼭 있어야 한다. */
+const KEY_NOT_NEEDED: ReadonlySet<string> = new Set(["DRAFT", "TALLIED", "PUBLISHED", "CONFIRMED", "CLOSED_UNOPENED", "CANCELLED", "INVALIDATED"]);
+const keyStillNeeded = (status: string) => !KEY_NOT_NEEDED.has(status);
+
 @Injectable()
 export class VaultService {
   constructor(private readonly prisma: PrismaService, private readonly audit: AuditService, private readonly clock: Clock) {}
@@ -154,7 +158,8 @@ export class VaultService {
 
   /**
    * 보관소를 비우고 처음부터 다시 만들게 한다. 복구 문구를 잃어버려 아무것도 못 하게 된 사람을 위한 길이다.
-   * 확정된 선거의 키가 하나라도 맡겨져 있으면 거부한다(그 키는 다시 만들 수 없다).
+   * 확정됐지만 아직 개표가 끝나지 않은 선거의 키가 하나라도 맡겨져 있으면 거부한다(그 키는 다시 만들 수 없다).
+   * 개표를 마쳤거나 공표, 미개표 종결, 취소로 끝난 선거의 키는 더 쓸 일이 없으므로 함께 지운다.
    * 초안 선거에 이미 낸 공개키는 함께 거둔다: 짝이 되는 비밀키를 더는 열 수 없으므로 새 키를 내야 한다.
    */
   async reset(user: RequestUser): Promise<VaultResponse> {
@@ -167,19 +172,19 @@ export class VaultService {
         include: { trustee: { select: { id: true, publicKey: true, election: { select: { id: true, status: true } } } } },
       });
       if (!v && rows.length === 0) return this.view(tx, user.id);
-      const held = rows.filter((r) => r.trustee.election.status !== "DRAFT");
+      const held = rows.filter((r) => keyStillNeeded(r.trustee.election.status));
       if (held.length > 0) {
         await this.audit.append({
           actorId: user.id, action: "keyvault.reset.denied", resourceType: "KEY_VAULT", resourceId: user.id,
           detail: { reason: "VAULT_IN_USE", elections: new Set(held.map((r) => r.electionId)).size },
         });
-        throw conflict("VAULT_IN_USE", "확정된 선거의 키가 맡겨져 있어 보관소를 비울 수 없습니다. 그 선거가 끝난 뒤에 다시 해 주세요.");
+        throw conflict("VAULT_IN_USE", "아직 개표가 끝나지 않은 선거의 키가 맡겨져 있어 보관소를 비울 수 없습니다. 그 선거가 끝난 뒤에 다시 해 주세요.");
       }
-      const withdrawn = [...new Set(rows.filter((r) => r.trustee.publicKey === r.publicKey).map((r) => r.trustee.id))];
+      const withdrawn = [...new Set(rows.filter((r) => r.trustee.election.status === "DRAFT" && r.trustee.publicKey === r.publicKey).map((r) => r.trustee.id))];
       // 선거 행을 잠그고 초안인지 다시 본다(그 사이 확정됐으면 물러난다)
       for (const id of [...new Set(rows.map((r) => r.electionId))].sort()) {
         const [e] = await tx.$queryRaw<{ status: string }[]>`SELECT "status" FROM "Election" WHERE "id" = ${id} FOR UPDATE`;
-        if (e && e.status !== "DRAFT") throw conflict("VAULT_IN_USE", "확정된 선거의 키가 맡겨져 있어 보관소를 비울 수 없습니다. 그 선거가 끝난 뒤에 다시 해 주세요.");
+        if (e && keyStillNeeded(e.status)) throw conflict("VAULT_IN_USE", "아직 개표가 끝나지 않은 선거의 키가 맡겨져 있어 보관소를 비울 수 없습니다. 그 선거가 끝난 뒤에 다시 해 주세요.");
       }
       if (withdrawn.length > 0)
         await tx.trustee.updateMany({ where: { id: { in: withdrawn } }, data: { publicKey: null, keyProof: Prisma.DbNull, keySubmittedAt: null } });

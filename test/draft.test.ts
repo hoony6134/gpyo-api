@@ -179,7 +179,7 @@ describe("초안 파기와 위원 다시 지정", () => {
     const frozen = await ctx.call("POST", `${E(d2)}/freeze`, { token: t });
     assert.equal(frozen.status, 200, JSON.stringify(frozen.body));
     const election = ctx.box.registered.get(d2.electionId)!.election;
-    assert.equal(election.trustees.length, 2);
+    assert.equal(election.trustees!.length, 2);
     assert.equal((await obtainToken(ctx, election, (await ctx.login(sid(1))).token)).res.status, 200);
   });
 });
