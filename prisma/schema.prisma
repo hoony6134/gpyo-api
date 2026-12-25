@@ -22,6 +22,7 @@ model User {
   studentIdVerified Boolean  @default(false)
   createdAt         DateTime @default(now())
   lastLoginAt       DateTime?
+  orgQuota          Int      @default(10) // 만들 수 있는 단체 수. 한도 요청이 승인되면 늘어난다
 
   grants           Grant[]              @relation("GrantSubject")
   grantsGiven      Grant[]              @relation("GrantGiver")
@@ -52,6 +53,29 @@ model Organization {
   elections Election[]
 
   @@index([createdById])
+}
+
+enum QuotaRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// 단체 수 한도를 늘려 달라는 요청. 한 사람에게 대기 중인 요청은 하나뿐이다(부분 유일 인덱스).
+model OrgQuotaRequest {
+  id          String             @id @default(cuid())
+  userId      String
+  reason      String // 감사 로그에는 적지 않는다
+  requested   Int
+  status      QuotaRequestStatus @default(PENDING)
+  granted     Int? // 승인하면서 정한 한도
+  note        String? // 처리한 사람이 남긴 말
+  decidedById String?
+  decidedAt   DateTime?
+  createdAt   DateTime           @default(now())
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
 }
 
 enum Role {

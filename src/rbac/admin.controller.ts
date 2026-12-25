@@ -12,9 +12,7 @@ import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
 import { isPermission, ROLE_PERMISSIONS } from "./permissions.js";
 import { RbacService } from "./rbac.service.js";
 
-/** 한 사람이 만들 수 있는 단체 수. 시스템 관리자는 세지 않는다. */
-export const MAX_ORGS_PER_USER = 5;
-const ORG_LOCK_KEY = 7_496_002; // pg_advisory_xact_lock(키, 사용자 해시): 같은 사람의 단체 만들기를 한 줄로 세운다
+export const ORG_LOCK_KEY = 7_496_002; // pg_advisory_xact_lock(키, 사용자 해시): 같은 사람의 단체 만들기를 한 줄로 세운다
 
 export class CreateOrgRequest {
   @ApiPropertyOptional({ example: "house", description: "주소에 쓰는 짧은 이름 (영문 소문자·숫자·-). 보내지 않으면 서버가 정한다" })
@@ -113,7 +111,7 @@ export class AdminController {
 
   /**
    * 로그인한 사람은 누구나 단체를 만들 수 있고, 만든 사람이 그 단체의 관리자(ORG_ADMIN)가 된다.
-   * 한 사람이 만들 수 있는 단체는 MAX_ORGS_PER_USER 개까지다.
+   * 한 사람이 만들 수 있는 단체 수는 User.orgQuota(기본 10)까지이고, 더 필요하면 POST /org-quota-requests 로 요청한다.
    * 시스템 관리자는 수에 제한이 없고 관리자 권한도 자동으로 받지 않는다(명단·선거를 보지 않는다는 원칙). 필요하면 POST /grants 로 따로 준다.
    */
   @Post("orgs")
@@ -131,7 +129,8 @@ export class AdminController {
         const created = await this.prisma.$transaction(async (tx) => {
           if (!sysadmin) {
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ORG_LOCK_KEY}::int, hashtext(${user.id}))`;
-            if ((await tx.organization.count({ where: { createdById: user.id } })) >= MAX_ORGS_PER_USER) return null;
+            const { orgQuota } = await tx.user.findUniqueOrThrow({ where: { id: user.id }, select: { orgQuota: true } });
+            if ((await tx.organization.count({ where: { createdById: user.id } })) >= orgQuota) return { limit: orgQuota };
           }
           const org = await tx.organization.create({ data: { slug, name, createdById: user.id } });
           const grant = sysadmin ? null : await tx.grant.create({
@@ -149,9 +148,9 @@ export class AdminController {
           }
           return org;
         });
-        if (!created) {
-          await this.audit.append({ actorId: user.id, action: "org.create.denied", resourceType: "SYSTEM", detail: { reason: "LIMIT" } });
-          throw forbidden(`한 사람이 만들 수 있는 단체는 ${MAX_ORGS_PER_USER}개까지예요.`, "ORG_LIMIT");
+        if ("limit" in created) {
+          await this.audit.append({ actorId: user.id, action: "org.create.denied", resourceType: "SYSTEM", detail: { reason: "LIMIT", limit: created.limit } });
+          throw forbidden(`단체는 ${created.limit}개까지 만들 수 있어요. 더 필요하면 한도를 늘려 달라고 요청해 주세요.`, "ORG_LIMIT");
         }
         return orgDto(created);
       } catch (e) {

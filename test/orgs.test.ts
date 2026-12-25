@@ -63,30 +63,31 @@ describe("단체 만들기와 확인된 단체", () => {
     assert.equal(await ctx.prisma.grant.count({ where: { userId: u.id } }), 1);
   });
 
-  it("한 사람이 만들 수 있는 단체는 5개까지이고, 권한을 회수해도 수는 줄지 않는다", async () => {
+  it("한 사람이 만들 수 있는 단체는 10개까지이고, 권한을 회수해도 수는 줄지 않는다", async () => {
     const u = await ctx.login(sid(13));
-    const made = await Promise.all(Array.from({ length: 7 }, (_, i) => ctx.call("POST", "/orgs", { token: u.token, body: { name: `단체 ${i}` } })));
-    assert.equal(made.filter((r) => r.status === 201).length, 5);
+    const made = await Promise.all(Array.from({ length: 12 }, (_, i) => ctx.call("POST", "/orgs", { token: u.token, body: { name: `단체 ${i}` } })));
+    assert.equal(made.filter((r) => r.status === 201).length, 10);
     const refused = made.filter((r) => r.status !== 201);
     assert.equal(refused.length, 2);
     for (const r of refused) {
       assert.equal(r.status, 403);
       assert.equal(r.body.code, "ORG_LIMIT");
     }
-    assert.equal(await ctx.prisma.organization.count({ where: { createdById: u.id } }), 5);
-    assert.equal(await ctx.prisma.grant.count({ where: { userId: u.id, role: "ORG_ADMIN" } }), 5);
+    assert.match(refused[0].body.message, /10개까지/);
+    assert.equal(await ctx.prisma.organization.count({ where: { createdById: u.id } }), 10);
+    assert.equal(await ctx.prisma.grant.count({ where: { userId: u.id, role: "ORG_ADMIN" } }), 10);
     const denied = await audits("org.create.denied", u.id);
     assert.equal(denied.length, 2);
-    assert.deepEqual(denied[0].detail, { reason: "LIMIT" });
+    assert.deepEqual(denied[0].detail, { reason: "LIMIT", limit: 10 });
 
     const me = await ctx.call("GET", "/me", { token: u.token });
     assert.equal((await ctx.call("DELETE", `/grants/${me.body.grants[0].id}`, { token: u.token })).status, 204);
-    assert.equal((await ctx.call("POST", "/orgs", { token: u.token, body: { name: "여섯 번째" } })).status, 403);
+    assert.equal((await ctx.call("POST", "/orgs", { token: u.token, body: { name: "열한 번째" } })).status, 403);
   });
 
   it("시스템 관리자는 수 제한이 없고 관리자 권한을 자동으로 받지 않는다", async () => {
     const before = await ctx.prisma.grant.count({ where: { userId: org.admin.id } });
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 11; i++) {
       const r = await ctx.call("POST", "/orgs", { token: org.admin.token, body: { name: `시스템이 만든 단체 ${i}` } });
       assert.equal(r.status, 201);
     }
@@ -181,6 +182,105 @@ describe("단체 만들기와 확인된 단체", () => {
     assert.equal((await ctx.call("GET", "/audit?before=x", { token: t })).status, 400);
     // 기본 순서는 그대로다
     assert.deepEqual((await ctx.call("GET", "/audit?limit=2", { token: t })).body.items.map((x: { seq: string }) => x.seq), ["1", "2"]);
+  });
+
+  it("한도 요청: 내고, 승인받으면 한도가 늘고, 사유는 감사 로그에 남지 않는다", async () => {
+    const u = await ctx.login(sid(16), "도라지");
+    const admin = org.admin.token;
+    const fresh = await ctx.call("GET", "/org-quota-requests/mine", { token: u.token });
+    assert.deepEqual(fresh.body, { quota: 10, used: 0, unlimited: false, max: 100, request: null });
+    assert.equal((await ctx.call("GET", "/org-quota-requests/mine", { token: admin })).body.unlimited, true);
+    assert.equal((await ctx.call("GET", "/org-quota-requests/mine")).status, 401);
+
+    // 형식: 사유가 있어야 하고, 지금 한도보다 크고 100 이하
+    for (const body of [{ requested: 20 }, { reason: "   ", requested: 20 }, { reason: "x".repeat(501), requested: 20 }, { reason: "행사", requested: 101 }, { reason: "행사", requested: 12.5 }])
+      assert.equal((await ctx.call("POST", "/org-quota-requests", { token: u.token, body })).status, 400, JSON.stringify(body).slice(0, 40));
+    const low = await ctx.call("POST", "/org-quota-requests", { token: u.token, body: { reason: "행사", requested: 10 } });
+    assert.equal(low.status, 400);
+    assert.equal(low.body.code, "QUOTA_NOT_HIGHER");
+    assert.equal((await ctx.call("POST", "/org-quota-requests", { token: admin, body: { reason: "행사", requested: 20 } })).body.code, "QUOTA_NOT_NEEDED");
+
+    const SECRET = "학과 행사마다 단체를 따로 둡니다 (비공개 사유)";
+    const [a, b] = await Promise.all([
+      ctx.call("POST", "/org-quota-requests", { token: u.token, body: { reason: `  ${SECRET} `, requested: 30 } }),
+      ctx.call("POST", "/org-quota-requests", { token: u.token, body: { reason: SECRET, requested: 30 } }),
+    ]);
+    // 대기 중인 요청은 하나뿐
+    assert.deepEqual([a.status, b.status].sort(), [201, 409]);
+    const made = a.status === 201 ? a : b;
+    assert.equal((a.status === 201 ? b : a).body.code, "QUOTA_REQUEST_PENDING");
+    assert.equal(made.body.status, "PENDING");
+    assert.equal(made.body.reason, SECRET);
+    assert.equal((await ctx.call("GET", "/org-quota-requests/mine", { token: u.token })).body.request.id, made.body.id);
+
+    // 심사는 시스템 관리자만
+    for (const [method, path] of [["GET", "/org-quota-requests"], ["POST", `/org-quota-requests/${made.body.id}/approve`], ["POST", `/org-quota-requests/${made.body.id}/reject`]]) {
+      for (const token of [u.token, org.orgAdmin.token]) assert.equal((await ctx.call(method, path, { token, body: method === "POST" ? { note: "x" } : undefined })).status, 403, path);
+    }
+    assert.equal((await audits("org.quota.denied", u.id)).length, 3);
+
+    const inbox = await ctx.call("GET", "/org-quota-requests", { token: admin });
+    assert.equal(inbox.status, 200);
+    const item = inbox.body.find((x: { id: string }) => x.id === made.body.id);
+    assert.deepEqual(item.user, { id: u.id, name: "도라지", studentId: sid(16), quota: 10, used: 0 });
+    assert.equal(item.reason, SECRET);
+
+    // 요청한 수보다 많이, 또는 지금 한도 이하로는 줄 수 없다
+    for (const granted of [31, 10]) {
+      const bad = await ctx.call("POST", `/org-quota-requests/${made.body.id}/approve`, { token: admin, body: { granted } });
+      assert.equal(bad.status, 400);
+      assert.equal(bad.body.code, "QUOTA_GRANT_INVALID");
+    }
+    assert.equal((await ctx.call("POST", "/org-quota-requests/nope/approve", { token: admin, body: {} })).status, 404);
+    const ok = await ctx.call("POST", `/org-quota-requests/${made.body.id}/approve`, { token: admin, body: { granted: 12, note: "우선 12개까지요" } });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.status, "APPROVED");
+    assert.equal(ok.body.granted, 12);
+    assert.equal((await ctx.call("POST", `/org-quota-requests/${made.body.id}/reject`, { token: admin, body: { note: "다시" } })).body.code, "QUOTA_REQUEST_DECIDED");
+    const mine = await ctx.call("GET", "/org-quota-requests/mine", { token: u.token });
+    assert.equal(mine.body.quota, 12);
+    assert.equal(mine.body.request.note, "우선 12개까지요");
+
+    // 늘어난 한도만큼만 만들 수 있다
+    const made12 = await Promise.all(Array.from({ length: 13 }, (_, i) => ctx.call("POST", "/orgs", { token: u.token, body: { name: `행사 ${i}` } })));
+    assert.equal(made12.filter((r) => r.status === 201).length, 12);
+    assert.match(made12.find((r) => r.status === 403)!.body.message, /12개까지/);
+
+    // 감사 로그: 누가 무엇을 했는지만 남고, 사유와 메모는 없다
+    const [req] = await audits("org.quota.request", u.id);
+    assert.deepEqual(req.detail, { requestId: made.body.id, requested: 30, quota: 10 });
+    const approved = (await audits("org.quota.approve", org.admin.id)).at(-1)!;
+    assert.deepEqual(approved.detail, { requestId: made.body.id, userId: u.id, requested: 30, granted: 12, from: 10 });
+    const all = JSON.stringify(await ctx.prisma.auditLog.findMany({ select: { detail: true } }));
+    assert.ok(!all.includes("비공개 사유") && !all.includes("우선 12개"));
+    assert.equal((await ctx.call("GET", "/audit/verify", { token: admin })).body.ok, true);
+  });
+
+  it("한도 요청: 반려에는 이유가 있어야 하고, 한도는 그대로이며 다시 요청할 수 있다", async () => {
+    const u = await ctx.login(sid(17));
+    const admin = org.admin.token;
+    const r = await ctx.call("POST", "/org-quota-requests", { token: u.token, body: { reason: "많이 필요해요", requested: 100 } });
+    assert.equal(r.status, 201);
+    for (const body of [{}, { note: "  " }]) assert.equal((await ctx.call("POST", `/org-quota-requests/${r.body.id}/reject`, { token: admin, body })).status, 400);
+    const no = await ctx.call("POST", `/org-quota-requests/${r.body.id}/reject`, { token: admin, body: { note: "어디에 쓰는지 더 알려 주세요" } });
+    assert.equal(no.status, 200);
+    assert.equal(no.body.status, "REJECTED");
+    assert.equal(no.body.granted, null);
+    const mine = await ctx.call("GET", "/org-quota-requests/mine", { token: u.token });
+    assert.equal(mine.body.quota, 10);
+    assert.equal(mine.body.request.status, "REJECTED");
+    assert.equal(mine.body.request.note, "어디에 쓰는지 더 알려 주세요");
+    assert.deepEqual((await audits("org.quota.reject", org.admin.id)).at(-1)!.detail, { requestId: r.body.id, userId: u.id, requested: 100 });
+    assert.equal((await ctx.call("POST", `/org-quota-requests/${r.body.id}/approve`, { token: admin, body: {} })).status, 409);
+
+    const again = await ctx.call("POST", "/org-quota-requests", { token: u.token, body: { reason: "동아리 연합 행사 15개", requested: 15 } });
+    assert.equal(again.status, 201);
+    const list = await ctx.call("GET", "/org-quota-requests", { token: admin });
+    // 대기 중인 것이 먼저 온다
+    assert.equal(list.body[0].status, "PENDING");
+    assert.ok(list.body.some((x: { id: string; status: string }) => x.id === r.body.id && x.status === "REJECTED"));
+    assert.equal((await ctx.call("POST", `/org-quota-requests/${again.body.id}/approve`, { token: admin, body: {} })).body.granted, 15);
+    assert.equal((await ctx.prisma.user.findUniqueOrThrow({ where: { id: u.id } })).orgQuota, 15);
   });
 
   it("시스템 관리자 계정은 SYSTEM_ADMIN_SUBS 로 정해진다", async () => {

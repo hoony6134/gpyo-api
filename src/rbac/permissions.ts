@@ -4,6 +4,7 @@ import type { Role } from "@prisma/client";
 export const PERMISSIONS = [
   "org.create",
   "org.verify",
+  "org.quota",
   "election.create",
   "election.edit",
   "election.freeze",
@@ -29,7 +30,7 @@ export const isPermission = (s: string): s is Permission => (PERMISSIONS as read
  * TRUSTEE 는 권한 묶음이 아니라 선거의 Trustee 행으로 판정한다.
  */
 export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
-  SYSTEM_ADMIN: ["org.create", "org.verify", "grant.manage", "audit.view"],
+  SYSTEM_ADMIN: ["org.create", "org.verify", "org.quota", "grant.manage", "audit.view"],
   ORG_ADMIN: [
     "election.create", "election.edit", "election.freeze", "election.close",
     "electorate.view", "electorate.upload", "group.manage", "group.use", "eligibility.review",
