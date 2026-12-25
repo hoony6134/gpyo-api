@@ -3,16 +3,15 @@
 지표(Jipyo, GIST 학부 전자투표)의 **인증·명부·선거·권한·투표권 발급** 서비스입니다. NestJS + Prisma(PostgreSQL), Node 22.
 
 - 로그인(인포팀 계정 OIDC ID 토큰 검증 → 세션 JWT), 권한(RBAC + ACL), 명단 올리기와 버전 관리, 선거 초안·확정·종료·개표 결과 저장·공표, 투표율, 감사 로그를 맡습니다.
-- 비밀투표의 투표권은 은닉 서명으로 발급합니다. 이 서비스는 가려진 값에만 서명하고, 가려진 값도 서명도 저장하지 않습니다. **이 DB에는 "누가 투표권을 받았는지"까지만 있고 표의 내용은 없습니다.** 표는 다른 저장소·다른 DB인 [gpyo-box](../gpyo-box)에만 있습니다.
+- 비밀투표의 투표권은 은닉 서명으로 발급합니다. 이 서비스는 가려진 값에만 서명하고, 가려진 값도 서명도 저장하지 않습니다. **이 DB에는 "누가 투표권을 받았는지"까지만 있고 표의 내용은 없습니다.** 표는 다른 저장소·다른 DB인 [gpyo-box](https://github.com/hoony6134/gpyo-box)에만 있습니다.
 - 표를 열 수 있는 키는 이 서비스에 없습니다. 개표는 투표함의 공개 게시판을 받아 `gpyo-crypto` 의 `verifyBoard` 로 전부 다시 검증한 뒤 결과만 저장합니다.
-- HTTP 규약은 [gpyo-docs/API.md](../gpyo-docs/API.md), 암호 규약은 [gpyo-crypto/PROTOCOL.md](../gpyo-crypto/PROTOCOL.md) 입니다. 암호 코드는 여기서 다시 구현하지 않고 `gpyo-crypto` 를 그대로 씁니다.
+- HTTP 규약은 [gpyo-docs/API.md](https://github.com/hoony6134/gpyo-docs/blob/main/API.md), 암호 규약은 [gpyo-crypto/PROTOCOL.md](https://github.com/hoony6134/gpyo-crypto/blob/main/PROTOCOL.md) 입니다. 암호 코드는 여기서 다시 구현하지 않고 `gpyo-crypto` 를 그대로 씁니다.
 
 ## 실행
 
-`gpyo-crypto` 는 아직 npm 에 올리지 않아 `file:../gpyo-crypto` 의존성입니다. 두 저장소를 같은 폴더에 나란히 두고, `gpyo-crypto` 를 먼저 빌드합니다.
+`gpyo-crypto` 는 깃 주소(커밋 고정)로 받습니다. 따로 빌드할 필요가 없습니다.
 
 ```sh
-(cd ../gpyo-crypto && npm ci)      # dist/ 를 만든다
 npm ci
 cp .env.example .env               # 값을 채운다 (아래 표)
 npm run db:migrate                 # prisma migrate deploy (.env 를 읽는다)
@@ -87,7 +86,7 @@ api/index.ts      Vercel 함수 진입점
 
 ## 배포 (Vercel)
 
-`vercel.json` 과 `api/index.ts` 를 두었지만 **Vercel 에서 실제로 배포해 보지는 않았습니다.** 로컬에서는 `dist/serverless.js` 의 핸들러가 동작하는 것만 확인했습니다. `file:../gpyo-crypto` 의존성은 Vercel 빌드에서 풀리지 않으므로, 배포하려면 `gpyo-crypto` 를 npm(또는 git) 의존성으로 바꿔야 합니다. 확정·개표 요청은 수 초가 걸릴 수 있습니다(RSA 키 생성, 게시판 전체 검증).
+`main` 에 푸시하면 Vercel 이 배포합니다. 빌드할 때 `prisma migrate deploy` 로 스키마를 적용합니다. 확정·개표 요청은 수 초가 걸릴 수 있습니다(RSA 키 생성, 게시판 전체 검증).
 
 ## 라이선스
 

@@ -6,10 +6,11 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "node": "22.x"
   },
   "scripts": {
     "build": "prisma generate && tsc -p tsconfig.build.json",
+    "vercel-build": "prisma migrate deploy && npm run build",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
@@ -30,7 +31,7 @@
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
     "express": "^5.3.0",
-    "gpyo-crypto": "file:../gpyo-crypto",
+    "gpyo-crypto": "github:hoony6134/gpyo-crypto#fed91aafa81ee6fb2efa4dcfd345a423075702cf",
     "iconv-lite": "^0.7.3",
     "jose": "^6.3.1",
     "multer": "^2.5.0",
