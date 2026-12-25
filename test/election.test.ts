@@ -321,7 +321,7 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
 
     // 투표함이 다른 발급 키를 쓴 선거로 바꿔치기했다
     const swapped = structuredClone(good);
-    swapped.election.issuerKey = { n: swapped.election.issuerKey.n.replace(/.$/, "1"), e: swapped.election.issuerKey.e };
+    swapped.election.issuerKey = { n: swapped.election.issuerKey.n.replace(/.$/, (c) => (c === "1" ? "3" : "1")), e: swapped.election.issuerKey.e };
     ctx.box.boards.set(d.electionId, swapped);
     const r3 = await ctx.call("POST", `${E()}/tally`, { token: t });
     assert.equal(r3.status, 502);
