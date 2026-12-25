@@ -296,6 +296,38 @@ describe("개표 위원 키 보관소", () => {
     assert.deepEqual((await ctx.call("GET", esc(d2), { token: B().token })).body.phrase, b.phrase);
   });
 
+  it("보관소를 비우면 초안에 낸 공개키도 거둬지고, 확정된 선거의 키가 있으면 비울 수 없다", async () => {
+    const d3 = await setupDraft(ctx, org);
+    const C = await ctx.login(sid(77));
+    assert.equal((await ctx.call("DELETE", "/me/key-vault")).status, 401);
+    // 보관소가 없어도 비우기는 그냥 성공한다
+    assert.equal((await ctx.call("DELETE", "/me/key-vault", { token: C.token })).status, 200);
+    assert.equal((await ctx.call("PUT", `${E(d3)}/trustees`, { token: org.orgAdmin.token, body: { userIds: [C.id] } })).status, 200);
+    const k = trusteeKeygen(d3.electionId, 0);
+    let v = await ctx.call("PUT", "/me/key-vault", { token: C.token, body: { expect: { passkeyGen: 0, phraseGen: 0 }, phrase: phrase(), escrows: [] } });
+    assert.equal(v.status, 200);
+    assert.equal((await ctx.call("PUT", esc(d3), { token: C.token, body: { expect: { passkeyGen: 0, phraseGen: 1 }, h: k.pub.h, phrase: phraseWrap() } })).status, 200);
+    assert.equal((await ctx.call("POST", `${E(d3)}/trustees/me/key`, { token: C.token, body: k.pub })).status, 200);
+    v = await ctx.call("DELETE", "/me/key-vault", { token: C.token });
+    assert.equal(v.status, 200);
+    assert.equal(v.body.phrase, null);
+    assert.deepEqual(v.body.escrows, []);
+    const tr = await ctx.prisma.trustee.findFirstOrThrow({ where: { electionId: d3.electionId, userId: C.id } });
+    assert.equal(tr.publicKey, null);
+    assert.equal(tr.keySubmittedAt, null);
+    const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: "keyvault.reset", actorId: C.id }, orderBy: { seq: "desc" } });
+    assert.deepEqual(log.detail, { escrows: 1, keysWithdrawn: 1, hadPasskey: false });
+    // 다시 처음부터 만들 수 있다
+    assert.equal((await ctx.call("PUT", "/me/key-vault", { token: C.token, body: { expect: { passkeyGen: 0, phraseGen: 0 }, phrase: phrase(), escrows: [] } })).status, 200);
+    // 확정된 선거의 키가 맡겨져 있으면 거부한다
+    assert.equal((await ctx.call("PUT", esc(d3), { token: C.token, body: { expect: { passkeyGen: 0, phraseGen: 1 }, h: k.pub.h, phrase: phraseWrap() } })).status, 200);
+    await ctx.prisma.election.update({ where: { id: d3.electionId }, data: { status: "FROZEN" } });
+    const no = await ctx.call("DELETE", "/me/key-vault", { token: C.token });
+    assert.equal(no.status, 409);
+    assert.equal(no.body.code, "VAULT_IN_USE");
+    assert.equal((await ctx.call("GET", "/me/key-vault", { token: C.token })).body.escrows.length, 1);
+  });
+
   it("위원을 다시 지정하면 보관분도 지워진다", async () => {
     assert.equal((await ctx.call("GET", `${esc(d1)}?h=${keys.b1.pub.h}`, { token: B().token })).status, 200);
     const r = await ctx.call("PUT", `${E(d1)}/trustees`, { token: org.orgAdmin.token, body: { userIds: [B().id, A().id] } });
@@ -337,12 +369,12 @@ describe("개표 위원 키 보관소", () => {
     const rows = await ctx.prisma.auditLog.findMany({ where: { OR: [{ action: { startsWith: "keyvault." } }, { action: { startsWith: "election.trustee.escrow." } }] } });
     const actions = new Set(rows.map((r) => r.action));
     for (const a of [
-      "keyvault.passkey.set", "keyvault.passkey.replace", "keyvault.phrase.set", "keyvault.phrase.replace", "keyvault.put.denied", "keyvault.escrows.read", "keyvault.escrow.purge",
+      "keyvault.passkey.set", "keyvault.passkey.replace", "keyvault.phrase.set", "keyvault.phrase.replace", "keyvault.put.denied", "keyvault.reset", "keyvault.reset.denied", "keyvault.escrows.read", "keyvault.escrow.purge",
       "election.trustee.escrow.put", "election.trustee.escrow.put.denied", "election.trustee.escrow.read", "election.trustee.escrow.read.denied", "election.trustee.escrow.verified",
     ])
       assert.ok(actions.has(a), a);
     const keysSeen = new Set(rows.flatMap((r) => Object.keys((r.detail ?? {}) as object)));
-    assert.deepEqual([...keysSeen].sort(), ["count", "escrows", "factor", "factors", "gen", "given", "h", "index", "reason", "replaced", "stored"]);
+    assert.deepEqual([...keysSeen].sort(), ["count", "elections", "escrows", "factor", "factors", "gen", "given", "h", "hadPasskey", "index", "keysWithdrawn", "reason", "replaced", "stored"]);
     assert.equal((await ctx.call("GET", "/audit/verify", { token: org.admin.token })).body.ok, true);
   });
 });

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Put, Query } from "@nestjs/common";
+import { Body, Controller, Get, HttpCode, Param, Post, Put, Query, Delete } from "@nestjs/common";
 import { ApiBearerAuth, ApiOkResponse, ApiQuery, ApiTags } from "@nestjs/swagger";
 import { CurrentUser, type RequestUser } from "../auth/decorators.js";
 import { badRequest } from "../common/errors.js";
@@ -25,6 +25,12 @@ export class VaultController {
   @ApiOkResponse({ type: VaultResponse })
   put(@CurrentUser() user: RequestUser, @Body() body: VaultPutRequest): Promise<VaultResponse> {
     return this.vault.put(user, body);
+  }
+
+  @Delete("me/key-vault")
+  @ApiOkResponse({ type: VaultResponse })
+  reset(@CurrentUser() user: RequestUser): Promise<VaultResponse> {
+    return this.vault.reset(user);
   }
 
   @Get("me/key-vault/escrows")

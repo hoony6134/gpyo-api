@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import type { KeyVault, Prisma, TrusteeKeyEscrow } from "@prisma/client";
+import { Prisma, type KeyVault, type TrusteeKeyEscrow } from "@prisma/client";
 import { AuditService } from "../audit/audit.service.js";
 import type { RequestUser } from "../auth/decorators.js";
 import { Clock } from "../common/clock.js";
@@ -148,6 +148,47 @@ export class VaultService {
           actorId: user.id, action: v ? "keyvault.phrase.replace" : "keyvault.phrase.set", resourceType: "KEY_VAULT", resourceId: user.id,
           detail: { gen: (v?.phraseGen ?? 0) + 1, escrows: rows.length },
         }, tx);
+      return this.view(tx, user.id);
+    });
+  }
+
+  /**
+   * 보관소를 비우고 처음부터 다시 만들게 한다. 복구 문구를 잃어버려 아무것도 못 하게 된 사람을 위한 길이다.
+   * 확정된 선거의 키가 하나라도 맡겨져 있으면 거부한다(그 키는 다시 만들 수 없다).
+   * 초안 선거에 이미 낸 공개키는 함께 거둔다: 짝이 되는 비밀키를 더는 열 수 없으므로 새 키를 내야 한다.
+   */
+  async reset(user: RequestUser): Promise<VaultResponse> {
+    await this.purge();
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockUser(tx, user.id);
+      const v = await tx.keyVault.findUnique({ where: { userId: user.id } });
+      const rows = await tx.trusteeKeyEscrow.findMany({
+        where: { userId: user.id },
+        include: { trustee: { select: { id: true, publicKey: true, election: { select: { id: true, status: true } } } } },
+      });
+      if (!v && rows.length === 0) return this.view(tx, user.id);
+      const held = rows.filter((r) => r.trustee.election.status !== "DRAFT");
+      if (held.length > 0) {
+        await this.audit.append({
+          actorId: user.id, action: "keyvault.reset.denied", resourceType: "KEY_VAULT", resourceId: user.id,
+          detail: { reason: "VAULT_IN_USE", elections: new Set(held.map((r) => r.electionId)).size },
+        });
+        throw conflict("VAULT_IN_USE", "확정된 선거의 키가 맡겨져 있어 보관소를 비울 수 없습니다. 그 선거가 끝난 뒤에 다시 해 주세요.");
+      }
+      const withdrawn = [...new Set(rows.filter((r) => r.trustee.publicKey === r.publicKey).map((r) => r.trustee.id))];
+      // 선거 행을 잠그고 초안인지 다시 본다(그 사이 확정됐으면 물러난다)
+      for (const id of [...new Set(rows.map((r) => r.electionId))].sort()) {
+        const [e] = await tx.$queryRaw<{ status: string }[]>`SELECT "status" FROM "Election" WHERE "id" = ${id} FOR UPDATE`;
+        if (e && e.status !== "DRAFT") throw conflict("VAULT_IN_USE", "확정된 선거의 키가 맡겨져 있어 보관소를 비울 수 없습니다. 그 선거가 끝난 뒤에 다시 해 주세요.");
+      }
+      if (withdrawn.length > 0)
+        await tx.trustee.updateMany({ where: { id: { in: withdrawn } }, data: { publicKey: null, keyProof: Prisma.DbNull, keySubmittedAt: null } });
+      await tx.trusteeKeyEscrow.deleteMany({ where: { userId: user.id } });
+      await tx.keyVault.deleteMany({ where: { userId: user.id } });
+      await this.audit.append({
+        actorId: user.id, action: "keyvault.reset", resourceType: "KEY_VAULT", resourceId: user.id,
+        detail: { escrows: rows.length, keysWithdrawn: withdrawn.length, hadPasskey: !!v?.passkeyCredentialId },
+      }, tx);
       return this.view(tx, user.id);
     });
   }
