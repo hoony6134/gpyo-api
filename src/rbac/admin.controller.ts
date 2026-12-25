@@ -8,7 +8,7 @@ import { GrantDto, grantDto, UserDto } from "../auth/auth.controller.js";
 import { CurrentUser, RequirePerm, type RequestUser } from "../auth/decorators.js";
 import { Clock } from "../common/clock.js";
 import { badRequest, conflict, forbidden, notFound } from "../common/errors.js";
-import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
+import { isUniqueViolation, PrismaService, type Tx } from "../common/prisma.service.js";
 import { ELECTION_SCOPE_ROLES, isPermission, ROLE_PERMISSIONS } from "./permissions.js";
 import { RbacService } from "./rbac.service.js";
 
@@ -84,6 +84,10 @@ export class GrantSubjectDto {
 /** GET /grants 의 한 항목: 권한 부여와 받은 사람 */
 export class GrantListItem extends GrantDto {
   @ApiProperty({ type: GrantSubjectDto, description: "권한을 받은 사람" }) user!: GrantSubjectDto;
+  @ApiProperty({
+    type: String, nullable: true, enum: ["LAST_ORG_ADMIN", "LAST_ELECTION_ADMIN"],
+    description: "지금 회수할 수 없는 이유. 회수할 수 있으면 null",
+  }) revokeBlockedBy!: string | null;
 }
 
 export class AuditEntryDto {
@@ -316,7 +320,35 @@ export class AdminController {
       orderBy: { createdAt: "asc" },
       include: { user: { select: { name: true, studentId: true } } },
     });
-    return grants.map((g) => ({ ...grantDto(g), user: { name: g.user.name, studentId: g.user.studentId } }));
+    // 회수하면 관리할 사람이 없어지는 권한은 화면에서 미리 막을 수 있게 알려 준다. 실제로 막는 것은 회수할 때다.
+    const blocked = new Map<string, string>();
+    for (const g of grants) {
+      if (g.role === "ORG_ADMIN" && g.resourceType === "ORGANIZATION" && grants.filter((x) => x.role === "ORG_ADMIN").length === 1) blocked.set(g.id, "LAST_ORG_ADMIN");
+      if (g.role === "ELECTION_ADMIN" && g.resourceType === "ELECTION" && g.resourceId && (await this.otherElectionManagers(this.prisma, g.id, g.resourceId)) === 0) {
+        blocked.set(g.id, "LAST_ELECTION_ADMIN");
+      }
+    }
+    return grants.map((g) => ({ ...grantDto(g), user: { name: g.user.name, studentId: g.user.studentId }, revokeBlockedBy: blocked.get(g.id) ?? null }));
+  }
+
+  /**
+   * 이 권한 말고 그 선거를 관리할 수 있는 사람의 수: 같은 선거의 다른 선거 관리자, 선거 묶음의 선거 관리자,
+   * 선거를 연 단체의 단체 관리자와 선거 관리자. 회수되지 않았고 만료 전인 것만 센다.
+   */
+  private async otherElectionManagers(db: Tx | PrismaService, grantId: string, electionId: string): Promise<number> {
+    const e = await db.election.findUnique({ where: { id: electionId }, select: { orgId: true, eventId: true } });
+    if (!e) return 0;
+    const now = this.clock.now();
+    return db.grant.count({
+      where: {
+        id: { not: grantId }, revokedAt: null, AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }],
+        OR: [
+          { role: "ELECTION_ADMIN", resourceType: "ELECTION", resourceId: electionId },
+          ...(e.eventId ? [{ role: "ELECTION_ADMIN" as const, resourceType: "ELECTION_EVENT" as const, resourceId: e.eventId }] : []),
+          { role: { in: ["ORG_ADMIN", "ELECTION_ADMIN"] }, resourceType: "ORGANIZATION", resourceId: e.orgId },
+        ],
+      },
+    });
   }
 
   @Delete("grants/:id")
@@ -339,6 +371,15 @@ export class AdminController {
         });
         if (others === 0) {
           throw conflict("LAST_ORG_ADMIN", "단체의 마지막 관리자는 회수할 수 없습니다. 다른 관리자를 먼저 지정해 주세요.");
+        }
+      }
+      // 선거의 마지막 관리자도 회수할 수 없다. 다만 그 선거를 연 단체에 관리자가 있으면 그 사람이 이어서 관리할 수 있으므로 회수된다.
+      if (g.role === "ELECTION_ADMIN" && g.resourceType === "ELECTION" && g.resourceId) {
+        const e = await tx.election.findUnique({ where: { id: g.resourceId }, select: { orgId: true } });
+        // 단체 관리자 회수와 같은 줄에 세운다: 단체 관리자와 선거 관리자를 동시에 회수해 아무도 남지 않는 일을 막는다.
+        if (e) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"gpyo/org-admins/" + e.orgId}))`;
+        if (e && (await this.otherElectionManagers(tx, g.id, g.resourceId)) === 0) {
+          throw conflict("LAST_ELECTION_ADMIN", "선거의 마지막 관리자는 회수할 수 없습니다. 다른 관리자를 먼저 지정해 주세요.");
         }
       }
       await tx.grant.update({ where: { id }, data: { revokedAt: this.clock.now() } });
