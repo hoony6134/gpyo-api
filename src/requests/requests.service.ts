@@ -256,6 +256,8 @@ export class RequestsService {
           electorate = before + 1;
           // 이미 계산해 둔 투표율이 있으면 분모만 맞춘다(투표자 수는 정해진 주기에만 다시 센다)
           await tx.turnoutSnapshot.updateMany({ where: { electionId }, data: { electorate } });
+          // 비워 둔 명부에 사람이 생기면 투표가 열릴 수 있다
+          await tx.election.updateMany({ where: { id: electionId, electorateEmpty: true }, data: { electorateEmpty: false } });
         }
 
         const state = !final ? "PENDING" : approve ? "EXECUTED" : "REJECTED";

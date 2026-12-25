@@ -1,9 +1,11 @@
-import { Body, Controller, Get, HttpCode, Param, Post } from "@nestjs/common";
-import { ApiBearerAuth, ApiOkResponse, ApiTags } from "@nestjs/swagger";
+import { Body, Controller, Get, HttpCode, Param, Post, Query } from "@nestjs/common";
+import { ApiBearerAuth, ApiOkResponse, ApiQuery, ApiTags } from "@nestjs/swagger";
 import { CurrentUser, RequirePerm, type RequestUser } from "../auth/decorators.js";
 import { ActionsService } from "./actions.service.js";
+import { ElectorateService } from "../elections/electorate.service.js";
 import {
-  ActionResponse, DecideActionBody, ExcludeBody, ExtendBody, OptionalReasonBody, PendingActionDto, ReasonBody, RejectActionBody, VoterListResponse, VoterRowDto,
+  ActionResponse, DecideActionBody, ElectorateChangeBody, ElectorateListResponse, ElectorateResponse, ExcludeBody, ExtendBody, OptionalReasonBody,
+  ParticipationExportBody, ParticipationExportResponse, ParticipationResponse, PendingActionDto, ReasonBody, RejectActionBody,
 } from "./dto.js";
 
 /**
@@ -14,7 +16,7 @@ import {
 @ApiBearerAuth()
 @Controller()
 export class ActionsController {
-  constructor(private readonly actions: ActionsService) {}
+  constructor(private readonly actions: ActionsService, private readonly electorate: ElectorateService) {}
 
   /** 조기 종료. 규칙에서 허용한 선거이고 투표 중일 때만. */
   @Post("elections/:id/close")
@@ -70,22 +72,65 @@ export class ActionsController {
     return this.actions.run(user, id, "ROSTER_CHANGE_AFTER_FREEZE", { ...body });
   }
 
-  /** 투표자 명단 추출. 바로 실행되면 rows 가 함께 온다. 승인이 필요하면 승인이 끝난 뒤 GET 으로 받는다. */
+  /**
+   * 참여 현황(누가 투표권을 받았고 누가 아직인지) 열람 요청. 승인이 필요한 선거에서 쓴다.
+   * 승인이 끝나면 요청한 사람이 24시간 동안 볼 수 있다. 승인이 필요 없는 선거에서는 요청 없이 바로 볼 수 있다.
+   */
   @Post("elections/:id/voter-list")
   @HttpCode(200)
-  @RequirePerm("turnout.view_names", "ELECTION", "id")
-  @ApiOkResponse({ type: VoterListResponse })
-  async voterList(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: ReasonBody): Promise<VoterListResponse> {
-    const r = await this.actions.run(user, id, "EXPORT_VOTER_LIST", { ...body });
-    return r.action ? r : { ...r, rows: await this.actions.voterRows(id) };
+  @RequirePerm("electorate.participation", "ELECTION", "id")
+  @ApiOkResponse({ type: ActionResponse })
+  voterList(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: ReasonBody): Promise<ActionResponse> {
+    return this.actions.run(user, id, "EXPORT_VOTER_LIST", { ...body });
   }
 
-  /** 승인이 끝난 투표자 명단을 요청한 사람이 받아 간다. 24시간 안에 한 번만. */
-  @Get("elections/:id/voter-list/:aid")
-  @RequirePerm("turnout.view_names", "ELECTION", "id")
-  @ApiOkResponse({ type: [VoterRowDto] })
-  voterListDownload(@CurrentUser() user: RequestUser, @Param("id") id: string, @Param("aid") aid: string): Promise<VoterRowDto[]> {
-    return this.actions.downloadVoterList(user, id, aid);
+  /** 참여 현황: 선거인마다 투표권을 받았는지. 표의 내용과는 이어지지 않는다. 볼 때마다 감사 기록이 남는다. */
+  @Get("elections/:id/participation")
+  @RequirePerm("electorate.participation", "ELECTION", "id")
+  @ApiQuery({ name: "filter", required: false, enum: ["all", "pending", "done"] })
+  @ApiQuery({ name: "q", required: false, description: "학번이나 이름의 일부" })
+  @ApiQuery({ name: "offset", required: false })
+  @ApiQuery({ name: "limit", required: false, description: "1–200, 기본 50" })
+  @ApiOkResponse({ type: ParticipationResponse })
+  participation(
+    @CurrentUser() user: RequestUser, @Param("id") id: string,
+    @Query("filter") filter?: string, @Query("q") q?: string, @Query("offset") offset?: string, @Query("limit") limit?: string,
+  ): Promise<ParticipationResponse> {
+    return this.electorate.participation(user, id, { filter, q, offset, limit });
+  }
+
+  /** 참여 현황 내보내기: 조건에 맞는 선거인 전부. 내보낼 때마다 감사 기록이 남는다. */
+  @Post("elections/:id/participation/export")
+  @HttpCode(200)
+  @RequirePerm("electorate.participation", "ELECTION", "id")
+  @ApiOkResponse({ type: ParticipationExportResponse })
+  participationExport(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: ParticipationExportBody): Promise<ParticipationExportResponse> {
+    return this.electorate.exportParticipation(user, id, body);
+  }
+
+  /** 선거인 명부. 선거를 고칠 수 있거나 명부를 볼 수 있는 사람에게만. */
+  @Get("elections/:id/electorate")
+  @ApiQuery({ name: "q", required: false, description: "학번이나 이름의 일부" })
+  @ApiQuery({ name: "offset", required: false })
+  @ApiQuery({ name: "limit", required: false, description: "1–200, 기본 50" })
+  @ApiOkResponse({ type: ElectorateListResponse })
+  electorateList(
+    @CurrentUser() user: RequestUser, @Param("id") id: string,
+    @Query("q") q?: string, @Query("offset") offset?: string, @Query("limit") limit?: string,
+  ): Promise<ElectorateListResponse> {
+    return this.electorate.list(user, id, { q, offset, limit });
+  }
+
+  /**
+   * 투표 시작 전 선거인 명부 수정: 추가, 이름·분류 수정, 삭제, 명단에서 다시 가져오기, 전부 비우기.
+   * 초안에서는 바로 실행된다. 확정한 선거에서는 "확정 후 명부 변경"의 승인 규칙을 따른다.
+   */
+  @Post("elections/:id/electorate")
+  @HttpCode(200)
+  @RequirePerm("election.edit", "ELECTION", "id")
+  @ApiOkResponse({ type: ElectorateResponse })
+  async electorateChange(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: ElectorateChangeBody): Promise<ElectorateResponse> {
+    return this.actions.run(user, id, "ROSTER_CHANGE_AFTER_FREEZE", await this.electorate.prepare(user, id, { ...body }));
   }
 
   /** 이 선거의 승인 요청: 대기 중인 것 전부와 최근에 끝난 것 */

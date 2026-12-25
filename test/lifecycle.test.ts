@@ -263,27 +263,69 @@ describe("연장·개표 기준·종결", () => {
     ctx.clock.set(new Date());
   });
 
-  it("투표자 명단 추출: 권한이 있어야 하고, 기본은 마감 뒤에만, 발급 시각 없이 나가고 감사에 남는다", async () => {
-    const { d, E, vote } = await open({ members: [{ studentId: sid(1), name: "가" }, { studentId: sid(2), name: "나" }, { studentId: sid(3), name: "다" }] });
-    await vote(2);
-    await vote(1);
+  it("참여 현황: 선거 관리자만, 투표가 시작된 뒤부터, 발급 시각 없이 나가고 볼 때마다 감사에 남는다", async () => {
+    const d0 = await setupDraft(ctx, org, { members: [{ studentId: sid(1), name: "가" }, { studentId: sid(2), name: "나", category: "G" }, { studentId: sid(3), name: "다" }], trustees: 1, opensInMs: HOUR, durationMs: 10 * HOUR });
+    const election = await freeze(ctx, org, d0);
+    const E = `/elections/${d0.electionId}`;
+    // 투표가 시작되기 전에는 볼 것이 없다
+    assert.equal((await ctx.call("GET", `${E}/participation`, { token: t })).body.code, "VOTER_LIST_NOT_YET");
+    ctx.clock.set(new Date(Date.now() + 2 * HOUR));
+    for (const n of [2, 1]) assert.equal((await obtainToken(ctx, election, (await ctx.login(sid(n))).token)).res.status, 200);
+
+    // 참관인, 심사 담당, 개표 위원은 볼 수 없다
     const observer = await member(ctx, org, 710, "OBSERVER");
-    assert.equal((await ctx.call("POST", `${E}/voter-list`, { token: observer.token, body: { reason: "x" } })).status, 403);
-    assert.equal((await ctx.call("POST", `${E}/voter-list`, { token: t, body: { reason: "투표 독려" } })).body.code, "VOTER_LIST_NOT_YET");
-    ctx.clock.set(new Date((await closesAt(d.electionId)).getTime() + 1000));
-    assert.equal((await ctx.call("POST", `${E}/voter-list`, { token: t, body: {} })).status, 400);
-    const r = await ctx.call("POST", `${E}/voter-list`, { token: t, body: { reason: "선거 시행세칙에 따른 투표자 확인" } });
-    assert.equal(r.status, 200);
-    assert.equal(r.body.action, null);
-    assert.deepEqual(r.body.rows, [{ studentId: sid(1), name: "가", category: null }, { studentId: sid(2), name: "나", category: null }]);
-    const log = await audits(d.electionId, "voterlist.export");
-    assert.deepEqual(log.map((x) => [x.actorId, x.detail]), [[org.orgAdmin.id, { count: 2, actionId: null }]]);
+    const reviewer = await member(ctx, org, 711, "ELIGIBILITY_REVIEWER");
+    for (const who of [observer, reviewer, d0.trustees[0]]) {
+      assert.equal((await ctx.call("GET", `${E}/participation`, { token: who.token })).status, 403);
+      assert.equal((await ctx.call("POST", `${E}/participation/export`, { token: who.token, body: {} })).status, 403);
+    }
+    assert.equal((await ctx.call("GET", `${E}/participation?filter=nope`, { token: t })).status, 400);
+
+    const all = await ctx.call("GET", `${E}/participation`, { token: t });
+    assert.equal(all.status, 200);
+    assert.deepEqual(
+      { basis: all.body.basis, counts: all.body.counts, total: all.body.total, accessUntil: all.body.accessUntil },
+      { basis: "TOKEN_ISSUED", counts: { electorate: 3, done: 2, pending: 1 }, total: 3, accessUntil: null },
+    );
+    assert.deepEqual(all.body.rows, [
+      { studentId: sid(1), name: "가", category: null, done: true, excluded: false },
+      { studentId: sid(2), name: "나", category: "G", done: true, excluded: false },
+      { studentId: sid(3), name: "다", category: null, done: false, excluded: false },
+    ]);
+    assert.ok(!JSON.stringify(all.body).includes("tokenIssuedAt"), "발급 시각은 나가지 않는다");
+    const notYet = await ctx.call("GET", `${E}/participation?filter=pending`, { token: t });
+    assert.deepEqual(notYet.body.rows.map((r: { studentId: string }) => r.studentId), [sid(3)]);
+    assert.equal(notYet.body.counts.electorate, 3, "집계는 조건과 무관하다");
+    const found = await ctx.call("GET", `${E}/participation?filter=done&q=${encodeURIComponent("나")}&limit=1`, { token: t });
+    assert.deepEqual({ total: found.body.total, ids: found.body.rows.map((r: { studentId: string }) => r.studentId) }, { total: 1, ids: [sid(2)] });
+    const paged = await ctx.call("GET", `${E}/participation?offset=1&limit=1`, { token: t });
+    assert.deepEqual({ total: paged.body.total, ids: paged.body.rows.map((r: { studentId: string }) => r.studentId) }, { total: 3, ids: [sid(2)] });
+
+    const out = await ctx.call("POST", `${E}/participation/export`, { token: t, body: { filter: "pending" } });
+    assert.equal(out.status, 200);
+    assert.deepEqual(out.body, { basis: "TOKEN_ISSUED", filter: "pending", rows: [{ studentId: sid(3), name: "다", category: null, done: false, excluded: false }] });
+
+    // 감사 기록: 누가, 어떤 조건으로, 몇 명을 봤는지만. 이름과 학번은 없다
+    const views = await audits(d0.electionId, "participation.view");
+    assert.deepEqual(views.map((x) => [x.actorId, x.detail]), [
+      [org.orgAdmin.id, { filter: "all", count: 3, offset: 0, limit: 50, searched: false }],
+      [org.orgAdmin.id, { filter: "pending", count: 1, offset: 0, limit: 50, searched: false }],
+      [org.orgAdmin.id, { filter: "done", count: 1, offset: 0, limit: 1, searched: true }],
+      [org.orgAdmin.id, { filter: "all", count: 3, offset: 1, limit: 1, searched: false }],
+    ]);
+    const exports = await audits(d0.electionId, "participation.export");
+    assert.deepEqual(exports.map((x) => [x.actorId, x.detail]), [[org.orgAdmin.id, { filter: "pending", count: 1 }]]);
+    const logged = JSON.stringify([...views, ...exports].map((x) => x.detail));
+    for (const secret of [sid(1), sid(2), sid(3), "가", "나", "다"]) assert.ok(!logged.includes(secret));
+
+    // 마감한 뒤에도 볼 수 있다
+    ctx.clock.set(new Date((await closesAt(d0.electionId)).getTime() + 1000));
+    assert.equal((await ctx.call("GET", `${E}/participation`, { token: t })).status, 200);
     ctx.clock.set(new Date());
 
-    // 투표 중에도 뽑게 한 선거와 아예 꺼 둔 선거
-    const during = await open({ rules: { revote: false, voterList: { whileOpen: true } } });
-    assert.equal((await ctx.call("POST", `${during.E}/voter-list`, { token: t, body: { reason: "투표 독려" } })).status, 200);
+    // 꺼 둔 선거
     const off = await open({ rules: { revote: false, voterList: { enabled: false } } });
+    assert.equal((await ctx.call("GET", `${off.E}/participation`, { token: t })).body.code, "VOTER_LIST_DISABLED");
     assert.equal((await ctx.call("POST", `${off.E}/voter-list`, { token: t, body: { reason: "x" } })).body.code, "VOTER_LIST_DISABLED");
   });
 

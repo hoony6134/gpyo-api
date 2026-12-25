@@ -150,21 +150,37 @@ describe("다자 승인", () => {
     assert.equal(await ctx.prisma.extension.count({ where: { electionId: d.electionId } }), 0);
   });
 
-  it("미개표 종결·무효·투표자 명단도 승인을 거치고, 명단은 요청한 사람이 한 번만 받는다", async () => {
+  it("미개표 종결·무효·참여 현황 열람도 승인을 거치고, 현황은 요청한 사람이 승인 뒤 24시간 동안만 본다", async () => {
     const { d, E } = await open({ rules: { revote: false, quorum: QUORUM }, approvalRules: { CLOSE_UNOPENED: 2, EXPORT_VOTER_LIST: 2, countProposer: true } });
     ctx.clock.set(new Date((await closesAt(d.electionId)).getTime() + 1000));
 
+    // 승인 없이는 볼 수 없다
+    const denied = await ctx.call("GET", `${E}/participation`, { token: b.token });
+    assert.deepEqual({ status: denied.status, code: denied.body.code }, { status: 403, code: "APPROVAL_REQUIRED" });
+    assert.equal((await ctx.call("POST", `${E}/participation/export`, { token: b.token, body: {} })).body.code, "APPROVAL_REQUIRED");
     const list = await ctx.call("POST", `${E}/voter-list`, { token: b.token, body: { reason: "세칙에 따른 확인" } });
-    assert.equal(list.body.rows, undefined);
     const lid = list.body.action.id;
-    assert.equal((await ctx.call("GET", `${E}/voter-list/${lid}`, { token: b.token })).body.code, "ACTION_NOT_EXECUTED");
+    assert.equal(list.body.action.kind, "EXPORT_VOTER_LIST");
+    assert.equal((await ctx.call("GET", `${E}/participation`, { token: b.token })).body.code, "APPROVAL_REQUIRED", "승인이 끝나기 전");
     assert.equal((await ctx.call("POST", `${E}/actions/${lid}/approve`, { token: a.token, body: {} })).body.action.status, "EXECUTED");
-    assert.equal((await ctx.call("GET", `${E}/voter-list/${lid}`, { token: a.token })).body.code, "NOT_PROPOSER");
-    const rows = await ctx.call("GET", `${E}/voter-list/${lid}`, { token: b.token });
-    assert.equal(rows.status, 200);
-    assert.deepEqual(rows.body, []);
-    assert.equal((await ctx.call("GET", `${E}/voter-list/${lid}`, { token: b.token })).body.code, "ALREADY_DOWNLOADED");
-    assert.equal(await ctx.prisma.auditLog.count({ where: { resourceId: d.electionId, action: { in: ["voterlist.export", "voterlist.download"] } } }), 2);
+    // 승인한 사람이 아니라 요청한 사람만 볼 수 있다
+    assert.equal((await ctx.call("GET", `${E}/participation`, { token: a.token })).body.code, "APPROVAL_REQUIRED");
+    const seen = await ctx.call("GET", `${E}/participation`, { token: b.token });
+    assert.equal(seen.status, 200);
+    assert.deepEqual(seen.body.counts, { electorate: 4, done: 0, pending: 4 });
+    const left = new Date(seen.body.accessUntil).getTime() - ctx.clock.now().getTime();
+    assert.ok(left <= 24 * HOUR && left > 24 * HOUR - 60_000, "승인 뒤 24시간");
+    assert.equal((await ctx.call("POST", `${E}/participation/export`, { token: b.token, body: { filter: "done" } })).body.rows.length, 0);
+    const trail = await ctx.prisma.auditLog.findMany({ where: { resourceId: d.electionId, action: { startsWith: "participation." } }, orderBy: { seq: "asc" } });
+    assert.deepEqual(trail.map((x) => x.action), [
+      "participation.view.denied", "participation.view.denied", "participation.view.denied", "participation.access", "participation.view.denied", "participation.view", "participation.export",
+    ]);
+    assert.equal((trail[5].detail as { actionId: string }).actionId, lid);
+    // 24시간이 지나면 다시 요청해야 한다
+    const back = ctx.clock.now();
+    ctx.clock.set(new Date(back.getTime() + 24 * HOUR + 1000));
+    assert.equal((await ctx.call("GET", `${E}/participation`, { token: b.token })).body.code, "APPROVAL_REQUIRED");
+    ctx.clock.set(back);
 
     const end = await ctx.call("POST", `${E}/close-unopened`, { token: a.token, body: { reason: "개표 기준 미달" } });
     assert.equal(end.body.status, "CLOSED");

@@ -327,7 +327,8 @@ export class ElectionAdminView {
   @ApiProperty() turnoutRefreshMin!: number;
   @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
   @ApiProperty({ type: String, format: "date-time", nullable: true }) frozenAt!: Date | null;
-  @ApiProperty({ type: String, nullable: true }) rosterHash!: string | null;
+  @ApiProperty({ type: String, nullable: true, description: "선거인 명부 해시. 확정할 때 정해지고, 투표 시작 전에 명부를 고치면 고친 명부의 값으로 바뀐다" }) rosterHash!: string | null;
+  @ApiPropertyOptional({ description: "확정한 뒤 명부를 비운 상태. 명부가 다시 생길 때까지 투표가 열리지 않는다" }) electorateEmpty?: boolean;
   @ApiProperty({ type: Number, nullable: true, description: "선거인 수. 확정 전에는 null" }) electorate!: number | null;
   @ApiProperty({ type: Number, nullable: true, description: "투표권 발급 수" }) issued!: number | null;
   @ApiProperty({ type: Number, nullable: true, description: "투표함의 게시판 기록 수. 투표함에서 읽지 못하면 null" }) boxBallots!: number | null;

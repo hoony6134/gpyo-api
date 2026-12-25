@@ -160,6 +160,10 @@ export class ElectionsService {
       const opensAt = body.opensAt ? new Date(body.opensAt) : e.opensAt;
       const closesAt = body.closesAt ? new Date(body.closesAt) : e.closesAt;
       this.checkWindow(opensAt, closesAt);
+      // 명단이나 분류 조건을 바꾸면 미리 떠 둔 명부는 버린다. 확정할 때 새 명단에서 다시 뜬다.
+      const categoryFilter = body.categoryFilter === undefined ? e.categoryFilter : body.categoryFilter || null;
+      const dropSnapshot = e.electorateTakenAt !== null && ((body.groupVersionId ?? e.groupVersionId) !== e.groupVersionId || categoryFilter !== e.categoryFilter);
+      if (dropSnapshot) await tx.electorateEntry.deleteMany({ where: { electionId: id } });
       if (contests) {
         await tx.option.deleteMany({ where: { contest: { electionId: id } } });
         await tx.contest.deleteMany({ where: { electionId: id } });
@@ -173,12 +177,13 @@ export class ElectionsService {
           categoryFilter: body.categoryFilter === undefined ? undefined : body.categoryFilter || null,
           turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin,
           ballotType: body.ballotType, approvalRules,
+          ...(dropSnapshot ? { electorateTakenAt: null } : {}),
           ...(contests ? { contests: { create: contests } } : {}),
         },
       });
       await this.audit.append({
         actorId: user.id, action: "election.edit", resourceType: "ELECTION", resourceId: id,
-        detail: { fields: Object.keys(body).filter((k) => (body as Record<string, unknown>)[k] !== undefined).sort() },
+        detail: { fields: Object.keys(body).filter((k) => (body as Record<string, unknown>)[k] !== undefined).sort(), ...(dropSnapshot ? { electorateSnapshotDropped: true } : {}) },
       }, tx);
       return { id, status: "DRAFT" };
     }).catch(rosterGone);
@@ -256,10 +261,12 @@ export class ElectionsService {
         if (trustees.some((t) => !t.publicKey || !t.keyProof)) throw conflict("TRUSTEE_KEYS_MISSING", "개표 위원 전원이 공개키를 내야 확정할 수 있습니다.");
       }
 
-      if (!e.groupVersionId) throw unprocessable("NO_ROSTER", "선거인 명부로 쓸 명단을 지정해 주세요.");
-      const members = await tx.groupMember.findMany({
-        where: { versionId: e.groupVersionId, ...(e.categoryFilter ? { category: e.categoryFilter } : {}) },
-      });
+      // 초안에서 명부를 미리 떠서 고쳐 두었으면 그 명부를 그대로 굳힌다. 아니면 지금 명단에서 뜬다.
+      const taken = e.electorateTakenAt !== null;
+      if (!taken && !e.groupVersionId) throw unprocessable("NO_ROSTER", "선거인 명부로 쓸 명단을 지정해 주세요.");
+      const members = taken
+        ? await tx.electorateEntry.findMany({ where: { electionId: id } })
+        : await tx.groupMember.findMany({ where: { versionId: e.groupVersionId!, ...(e.categoryFilter ? { category: e.categoryFilter } : {}) } });
       if (members.length === 0) throw unprocessable("EMPTY_ELECTORATE", "선거인이 한 명도 없습니다.");
       if (members.length < SMALL_ELECTORATE && e.turnoutVisibility !== "NONE" && e.turnoutRefreshMin === 0) {
         throw unprocessable("TURNOUT_REALTIME_TOO_SMALL", `선거인이 ${SMALL_ELECTORATE}명 미만이면 투표율을 실시간으로 공개할 수 없습니다.`);
@@ -268,9 +275,9 @@ export class ElectionsService {
       const rules = e.rules as Rules;
       const rosterRows = members.map((m) => ({ electionId: id, studentId: m.studentId, name: m.name, email: m.email, category: m.category, source: m.source }));
       if (open) {
-        await tx.electorateEntry.createMany({ data: rosterRows });
+        if (!taken) await tx.electorateEntry.createMany({ data: rosterRows });
         const rosterHash = contentHash(members);
-        await tx.election.update({ where: { id }, data: { status: "FROZEN", frozenAt: now, rosterHash } });
+        await tx.election.update({ where: { id }, data: { status: "FROZEN", frozenAt: now, rosterHash, electorateTakenAt: e.electorateTakenAt ?? now } });
         await this.audit.append({
           actorId: user.id, action: "election.freeze", resourceType: "ELECTION", resourceId: id,
           detail: { electorate: members.length, rosterHash, groupVersionId: e.groupVersionId, ballotType: "OPEN", approvalRules: e.approvalRules as Prisma.InputJsonObject },
@@ -294,13 +301,14 @@ export class ElectionsService {
         throw unprocessable("INVALID_TRUSTEE_KEY", "개표 위원의 공개키 증명을 확인하지 못했습니다.");
       }
 
-      await tx.electorateEntry.createMany({ data: rosterRows });
+      if (!taken) await tx.electorateEntry.createMany({ data: rosterRows });
       const rosterHash = contentHash(members);
       await tx.issuerKey.create({ data: { electionId: id, enc: sealIssuerSecret(this.config.issuerKek, id, sk.d) } });
       await tx.election.update({
         where: { id },
         data: {
-          status: "FROZEN", frozenAt: now, rosterHash, issuerPublicKey: election.issuerKey.n, encryptionPublicKey: h,
+          status: "FROZEN", frozenAt: now, rosterHash, electorateTakenAt: e.electorateTakenAt ?? now,
+          issuerPublicKey: election.issuerKey.n, encryptionPublicKey: h,
           electionJson: election as unknown as Prisma.InputJsonObject,
         },
       });
@@ -435,6 +443,7 @@ export class ElectionsService {
       rules: e.rules, groupVersionId: e.groupVersionId, categoryFilter: e.categoryFilter,
       turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin, ballotType: e.ballotType,
       frozenAt: e.frozenAt, rosterHash: e.rosterHash, electorate, issued,
+      ...(e.electorateEmpty ? { electorateEmpty: true } : {}),
       boxBallots: head?.count ?? null, ballots, boxStatus: head?.status ?? null,
       approvalRules: e.approvalRules, extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason,
       tallyReleasedAt: e.tallyReleasedAt, excluded,

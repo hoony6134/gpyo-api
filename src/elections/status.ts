@@ -6,10 +6,11 @@ export type EffectiveStatus = "DRAFT" | "FROZEN" | "OPEN" | "CLOSED" | "TALLIED"
 /**
  * 보여 주는 상태. DB 에는 DRAFT / FROZEN / TALLIED / PUBLISHED 만 저장하고,
  * OPEN / CLOSED 는 확정된 선거의 시작·종료 시각으로 정한다 (opensAt ≤ now < closesAt 이면 OPEN).
+ * 확정한 뒤 선거인 명부를 비운 선거(electorateEmpty)는 명부가 다시 생길 때까지 열리지 않고 FROZEN 에 머문다.
  */
-export function effectiveStatus(e: { status: ElectionStatus; opensAt: Date; closesAt: Date }, now: Date): EffectiveStatus {
+export function effectiveStatus(e: { status: ElectionStatus; opensAt: Date; closesAt: Date; electorateEmpty?: boolean }, now: Date): EffectiveStatus {
   if (e.status !== "FROZEN") return e.status;
-  if (now < e.opensAt) return "FROZEN";
+  if (now < e.opensAt || e.electorateEmpty === true) return "FROZEN";
   if (now < e.closesAt) return "OPEN";
   return "CLOSED";
 }

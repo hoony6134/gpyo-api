@@ -5,6 +5,7 @@ import { BoxClient } from "../box/box-client.js";
 import { ApiError, badRequest, conflict, unprocessable } from "../common/errors.js";
 import type { Tx } from "../common/prisma.service.js";
 import type { Permission } from "../rbac/permissions.js";
+import { type ElectorateChange, ElectorateService, participationBlock } from "./electorate.service.js";
 import { electionJsonOf } from "./elections.service.js";
 import { effectiveStatus, extensionRuleOf, quorumOf, type Rules } from "./status.js";
 
@@ -24,11 +25,18 @@ export const KIND_PERMISSION: Record<LifecycleKind, Permission> = {
   CANCEL: "election.cancel",
   CLOSE_UNOPENED: "election.cancel",
   INVALIDATE: "election.cancel",
-  EXPORT_VOTER_LIST: "turnout.view_names",
+  EXPORT_VOTER_LIST: "electorate.participation",
   ROSTER_CHANGE_AFTER_FREEZE: "eligibility.review",
 };
 
-export type ActionPayload = { reason: string; closesAt?: string; studentId?: string };
+export type ActionPayload = { reason: string; closesAt?: string; studentId?: string } & Partial<ElectorateChange>;
+
+/**
+ * 행위를 발의하거나 승인하는 데 필요한 권한. "확정 후 명부 변경" 가운데 선거인 제외는 심사 권한으로,
+ * 명부 자체를 고치는 일(추가·수정·삭제·다시 가져오기·비우기)은 선거를 고치는 권한으로 한다.
+ */
+export const permissionFor = (kind: LifecycleKind, payload: unknown): Permission =>
+  kind === "ROSTER_CHANGE_AFTER_FREEZE" && (payload as ActionPayload | null)?.op ? "election.edit" : KIND_PERMISSION[kind];
 export type ExecCtx = { actorId: string; actionId: string | null; now: Date; approverIds: string[] };
 
 const reasonOf = (raw: unknown, required: boolean): string => {
@@ -53,7 +61,7 @@ const counts = async (tx: Tx, electionId: string) => {
  */
 @Injectable()
 export class LifecycleService {
-  constructor(private readonly audit: AuditService, private readonly box: BoxClient) {}
+  constructor(private readonly audit: AuditService, private readonly box: BoxClient, private readonly electorate: ElectorateService) {}
 
   /** 요청 본문에서 행위에 필요한 값만 추려 검증한다. 저장되는 payload 가 된다. */
   parse(kind: LifecycleKind, body: Record<string, unknown>): ActionPayload {
@@ -64,6 +72,8 @@ export class LifecycleService {
         return { reason: reasonOf(body.reason, true), closesAt: closesAt.toISOString() };
       }
       case "ROSTER_CHANGE_AFTER_FREEZE": {
+        // 투표 시작 전 명부 수정. 사유는 확정한 선거에서만 꼭 받는다(check 에서 확인).
+        if (body.op !== undefined) return { reason: reasonOf(body.reason, false), ...this.electorate.parse(body) };
         const studentId = typeof body.studentId === "string" ? body.studentId.trim() : "";
         if (!/^\d{4,12}$/.test(studentId)) throw badRequest("제외할 사람의 학번을 적어 주세요.", "VALIDATION_FAILED");
         return { reason: reasonOf(body.reason, true), studentId };
@@ -117,13 +127,15 @@ export class LifecycleService {
         if (status !== "TALLIED" && status !== "PUBLISHED") throw conflict("NOT_TALLIED", "개표한 선거만 무효로 처리할 수 있습니다.");
         return;
       case "EXPORT_VOTER_LIST": {
-        if (status === "DRAFT") throw conflict("ELECTION_NOT_FROZEN", "아직 선거인 명부가 확정되지 않았습니다.");
-        if (rules.voterList?.enabled === false) throw conflict("VOTER_LIST_DISABLED", "투표자 명단 추출을 꺼 둔 선거입니다.");
-        const closed = e.status !== "FROZEN" || now >= e.closesAt;
-        if (!closed && rules.voterList?.whileOpen !== true) throw conflict("VOTER_LIST_NOT_YET", "투표자 명단은 투표가 끝난 뒤에 뽑을 수 있습니다.");
+        const blocked = participationBlock(e, now);
+        if (blocked) throw blocked;
         return;
       }
       case "ROSTER_CHANGE_AFTER_FREEZE": {
+        if (p.op) {
+          if (e.status !== "DRAFT" && !p.reason) throw badRequest("사유를 적어 주세요.", "VALIDATION_FAILED");
+          return this.electorate.check(tx, e, p as ElectorateChange, now);
+        }
         if (status !== "FROZEN" && status !== "OPEN") throw conflict("ROSTER_CHANGE_CLOSED", "확정한 뒤부터 투표가 끝나기 전까지만 선거인을 제외할 수 있습니다.");
         const entry = await tx.electorateEntry.findUnique({ where: { electionId_studentId: { electionId: e.id, studentId: p.studentId! } } });
         if (!entry) throw new ApiError(404, "NOT_ON_ROSTER", "선거인 명부에 없는 학번입니다.");
@@ -183,11 +195,13 @@ export class LifecycleService {
         return {};
       }
       case "EXPORT_VOTER_LIST": {
-        const { issued } = await counts(tx, e.id);
-        await log("voterlist.export", { count: issued });
+        // 참여 현황 열람을 허락한 기록. 실제로 본 일과 내보낸 일은 그때마다 따로 남는다.
+        const turnout = await counts(tx, e.id);
+        await log("participation.access", turnout);
         return {};
       }
       case "ROSTER_CHANGE_AFTER_FREEZE": {
+        if (p.op) return this.electorate.execute(tx, e, p as ElectorateChange, now, log);
         const entry = await tx.electorateEntry.findUniqueOrThrow({ where: { electionId_studentId: { electionId: e.id, studentId: p.studentId! } } });
         await tx.electorateEntry.update({ where: { id: entry.id }, data: { ineligibleAt: now, ineligibleReason: p.reason } });
         // 학번은 감사 로그에 적지 않는다. 명부의 행 id 만 남긴다.

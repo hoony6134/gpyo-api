@@ -55,6 +55,8 @@ export class VotingService {
     const blinded = Uint8Array.from(Buffer.from(blindedHex, "hex"));
 
     const blindSig = await this.prisma.$transaction(async (tx) => {
+      // 투표 시작 전 명부 수정과 겹치지 않게 선거 행을 공유 잠금으로 잡는다(발급끼리는 서로 막지 않는다)
+      await tx.$queryRaw`SELECT "id" FROM "Election" WHERE "id" = ${electionId} FOR SHARE`;
       const claimed = await tx.electorateEntry.updateMany({
         where: { id: entry.id, tokenIssuedAt: null, ineligibleAt: null },
         data: { tokenIssuedAt: now, userId: user.id },
@@ -73,6 +75,12 @@ export class VotingService {
       return Buffer.from(sig).toString("hex");
     });
     if (blindSig === null) {
+      // 발급을 기다리는 사이에 명부에서 빠졌을 수 있다
+      const still = await this.prisma.electorateEntry.findUnique({ where: { id: entry.id }, select: { ineligibleAt: true } });
+      if (!still || still.ineligibleAt) {
+        await deny("NOT_ELIGIBLE", true);
+        throw forbidden("이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
+      }
       await deny("ALREADY_ISSUED", false);
       throw conflict("TOKEN_ALREADY_ISSUED", "이미 투표권을 받았습니다.");
     }
@@ -114,6 +122,7 @@ export class VotingService {
     let cast: MyOpenBallot | null;
     try {
       cast = await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "Election" WHERE "id" = ${electionId} FOR SHARE`;
         const existing = await tx.openBallot.findUnique({ where: { electionId_userId: { electionId, userId: user.id } } });
         if (existing && !revote) return null;
         // 제외되지 않았고 다른 계정이 이미 쓴 행이 아닐 때만 표를 받는다
