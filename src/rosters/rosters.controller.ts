@@ -10,7 +10,8 @@ import { badRequest, conflict, notFound } from "../common/errors.js";
 import { isForeignKeyViolation, isUniqueViolation, PrismaService } from "../common/prisma.service.js";
 import { RbacService } from "../rbac/rbac.service.js";
 import { groupName } from "./group-name.js";
-import { contentHash, diffMembers, type Member, type RawRow, rowsFromFile, summaryText, validateRows } from "./roster-parser.js";
+import { categoryCounts, contentHash, diffMembers, type Member, type RawRow, REJECT_REASONS, type Rejected, summaryText, validateRows } from "./roster-parser.js";
+import { isTemplateId, readFile, readText, TEMPLATE_IDS, type TemplateId } from "./templates.js";
 
 export class CreateGroupRequest {
   @ApiProperty({ example: "2026-2 G하우스 거주자" })
@@ -33,19 +34,28 @@ export class RosterRowDto {
 }
 
 export class RosterJsonUpload {
-  @ApiProperty({ type: [RosterRowDto] }) rows!: RosterRowDto[];
+  @ApiPropertyOptional({ type: [RosterRowDto], description: "이미 나눈 행 (기본 양식)" }) rows?: RosterRowDto[];
+  @ApiPropertyOptional({ description: "엑셀에서 복사해 붙여 넣은 글(탭이나 쉼표로 나뉜 표). 머리글 행을 포함해야 한다" }) text?: string;
+  @ApiPropertyOptional({ enum: TEMPLATE_IDS, description: "양식. 보내지 않으면 머리글을 보고 고른다. 쿼리로 보내도 된다" }) template?: string;
 }
 
 export class RejectedRowDto {
   @ApiProperty({ description: "파일에서 보이는 행 번호 (JSON 이면 1부터 센 순서)" }) row!: number;
-  @ApiProperty({ enum: ["MISSING_STUDENT_ID", "INVALID_STUDENT_ID", "MISSING_NAME", "INVALID_EMAIL", "DUPLICATE_STUDENT_ID"] }) reason!: string;
+  @ApiPropertyOptional({ example: "A동 G315호", description: "하우스 거주자 양식에서 그 칸이 있는 호실" }) label?: string;
+  @ApiProperty({ enum: REJECT_REASONS }) reason!: string;
   @ApiProperty() message!: string;
 }
 
 export class ChangesDto {
   @ApiProperty() added!: number;
   @ApiProperty() removed!: number;
-  @ApiProperty() changed!: number;
+  @ApiProperty({ description: "이름·분류가 바뀌었거나 메일이 다른 주소로 바뀐 사람" }) changed!: number;
+  @ApiProperty({ description: "다른 것은 그대로인데 메일만 비게 된 사람 (메일 열 없이 다시 올린 경우)" }) emailCleared!: number;
+}
+
+export class CategoryCountDto {
+  @ApiProperty({ type: String, nullable: true, example: "G", description: "분류. 없으면 null" }) category!: string | null;
+  @ApiProperty() count!: number;
 }
 
 export class VersionUploadResponse {
@@ -56,6 +66,10 @@ export class VersionUploadResponse {
   @ApiProperty({ type: ChangesDto }) changes!: ChangesDto;
   @ApiProperty({ description: "학번순 [학번, 이름, 메일, 분류] 배열 JSON 의 SHA-256" }) contentHash!: string;
   @ApiProperty({ type: [RejectedRowDto] }) rejected!: RejectedRowDto[];
+  @ApiProperty({ enum: TEMPLATE_IDS, description: "이 명단을 읽은 양식" }) template!: string;
+  @ApiProperty({ enum: TEMPLATE_IDS, nullable: true, description: "머리글을 보고 알아낸 양식. JSON 행으로 올렸으면 null" }) detected!: string | null;
+  @ApiProperty({ type: Number, nullable: true, description: "읽은 호실 수 (하우스 거주자 양식). 다른 양식은 null" }) rooms!: number | null;
+  @ApiProperty({ type: [CategoryCountDto], description: "분류별 인원 (하우스 거주자 양식이면 하우스별)" }) categories!: CategoryCountDto[];
 }
 
 export class VersionDto {
@@ -139,7 +153,8 @@ export class RostersController {
   }
 
   /**
-   * 명단 올리기. multipart 의 file(csv/xls/xlsx) 또는 JSON { rows }.
+   * 명단 올리기. multipart 의 file(csv/xls/xlsx) 또는 JSON { rows } / { text }.
+   * 양식(template)은 standard(학번·이름, 메일과 분류는 있으면) 또는 housing(호실배정표). 보내지 않으면 머리글을 보고 고른다.
    * 틀린 행은 빼고 새 버전을 만들며, 빠진 행은 사유와 함께 돌려준다. ?dryRun=true 면 검증 결과만 돌려주고 저장하지 않는다.
    * 원본 파일은 저장하지 않고 해시만 감사 로그에 남긴다.
    */
@@ -153,30 +168,41 @@ export class RostersController {
     @CurrentUser() user: RequestUser,
     @Param("id") groupId: string,
     @UploadedFile() file: Express.Multer.File | undefined,
-    @Body() body: { rows?: unknown },
-    @Query("dryRun") dryRun?: string,
+    @Body() body: { rows?: unknown; text?: unknown; template?: unknown },
+    @Query() query: { dryRun?: string; template?: string },
   ): Promise<VersionUploadResponse> {
+    const wanted = query.template ?? body?.template;
+    if (wanted !== undefined && wanted !== "auto" && !isTemplateId(wanted)) throw badRequest("알 수 없는 양식입니다.", "ROSTER_TEMPLATE_UNKNOWN");
+    const want: TemplateId | undefined = isTemplateId(wanted) ? wanted : undefined;
+
     let rows: RawRow[];
+    let early: Rejected[] = [];
+    let read: { template: TemplateId; detected: TemplateId | null; rooms: number | null } = { template: "standard", detected: null, rooms: null };
     let fileName: string | null = null;
     let fileHash: string | null = null;
     if (file) {
       // multer 는 파일 이름을 latin1 로 읽는다. 한글 이름을 되살린다.
       fileName = Buffer.from(file.originalname, "latin1").toString("utf8").slice(0, 200);
       fileHash = sha256Hex(file.buffer);
-      rows = rowsFromFile(file.buffer, fileName);
+      ({ rows, rejected: early, ...read } = readFile(file.buffer, fileName, want));
+    } else if (typeof body?.text === "string") {
+      ({ rows, rejected: early, ...read } = readText(body.text, want));
     } else if (Array.isArray(body?.rows)) {
       rows = body.rows.map((r, i) => {
         const o = (r && typeof r === "object" ? r : {}) as Record<string, unknown>;
         return { row: i + 1, studentId: o.studentId, name: o.name, email: o.email, category: o.category };
       });
     } else {
-      throw badRequest("file 또는 rows 가 필요합니다.");
+      throw badRequest("file, text, rows 중 하나가 필요합니다.");
     }
 
-    const { members, rejected } = validateRows(rows, this.config.undergradRegex);
+    const checked = validateRows(rows, this.config.undergradRegex);
+    const members = checked.members;
+    const rejected = [...early, ...checked.rejected].sort((a, b) => a.row - b.row);
     if (members.length === 0) throw badRequest("받을 수 있는 행이 하나도 없습니다.", "ROSTER_EMPTY");
+    const extra = { ...read, categories: categoryCounts(members) };
     const hash = contentHash(members);
-    const dry = dryRun === "true" || dryRun === "1";
+    const dry = query.dryRun === "true" || query.dryRun === "1";
 
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -186,7 +212,7 @@ export class RostersController {
           : [];
         const changes = diffMembers(prevMembers, members);
         const summary = summaryText(changes);
-        if (dry) return { version: null, versionId: null, memberCount: members.length, summary, changes, contentHash: hash, rejected };
+        if (dry) return { version: null, versionId: null, memberCount: members.length, summary, changes, contentHash: hash, rejected, ...extra };
 
         const v = await tx.groupVersion.create({
           data: {
@@ -197,9 +223,9 @@ export class RostersController {
         await tx.groupMember.createMany({ data: members.map((m) => ({ ...m, versionId: v.id, source: v.source })) });
         await this.audit.append({
           actorId: user.id, action: "roster.version.create", resourceType: "GROUP", resourceId: groupId,
-          detail: { versionId: v.id, version: v.version, memberCount: members.length, rejected: rejected.length, contentHash: hash, fileHash, ...changes },
+          detail: { versionId: v.id, version: v.version, memberCount: members.length, rejected: rejected.length, contentHash: hash, fileHash, template: read.template, ...changes },
         }, tx);
-        return { version: v.version, versionId: v.id, memberCount: members.length, summary, changes, contentHash: hash, rejected };
+        return { version: v.version, versionId: v.id, memberCount: members.length, summary, changes, contentHash: hash, rejected, ...extra };
       }, { timeout: 30_000 });
     } catch (e) {
       if (isUniqueViolation(e)) throw conflict("ROSTER_VERSION_CONFLICT", "다른 사람이 같은 명단을 동시에 올렸습니다. 다시 시도해 주세요.");

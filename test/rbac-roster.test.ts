@@ -167,7 +167,7 @@ describe("명단 올리기", () => {
     assert.equal(r.status, 201);
     assert.equal(r.body.version, 2);
     assert.equal(r.body.memberCount, 3);
-    assert.deepEqual(r.body.changes, { added: 1, removed: 1, changed: 1 }); // +0004, −0002, 0003 은 하우스가 바뀜
+    assert.deepEqual(r.body.changes, { added: 1, removed: 1, changed: 1, emailCleared: 0 }); // +0004, −0002, 0003 은 하우스가 바뀜
     assert.equal(r.body.summary, "+1, −1, ~1");
   });
 

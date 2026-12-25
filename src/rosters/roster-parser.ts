@@ -5,10 +5,14 @@ import * as XLSX from "xlsx";
 import { sha256Hex } from "../common/canonical.js";
 import { badRequest } from "../common/errors.js";
 
-export type RawRow = { row: number; studentId: unknown; name: unknown; email?: unknown; category?: unknown };
+/** label 은 그 행이 어디서 왔는지 알려 주는 말(예: 호실). 거부 사유에만 쓰고 저장하지 않는다. */
+export type RawRow = { row: number; label?: string; studentId: unknown; name: unknown; email?: unknown; category?: unknown };
 export type Member = { studentId: string; name: string; email: string | null; category: string | null };
-export type RejectReason = "MISSING_STUDENT_ID" | "INVALID_STUDENT_ID" | "MISSING_NAME" | "INVALID_EMAIL" | "DUPLICATE_STUDENT_ID";
-export type Rejected = { row: number; reason: RejectReason; message: string };
+export const REJECT_REASONS = [
+  "MISSING_STUDENT_ID", "INVALID_STUDENT_ID", "MISSING_NAME", "INVALID_EMAIL", "DUPLICATE_STUDENT_ID", "INVALID_RESIDENT", "MISSING_HOUSE",
+] as const;
+export type RejectReason = (typeof REJECT_REASONS)[number];
+export type Rejected = { row: number; label?: string; reason: RejectReason; message: string };
 
 const MESSAGES: Record<RejectReason, string> = {
   MISSING_STUDENT_ID: "학번이 비어 있습니다.",
@@ -16,14 +20,15 @@ const MESSAGES: Record<RejectReason, string> = {
   MISSING_NAME: "이름이 비어 있습니다.",
   INVALID_EMAIL: "메일 주소 형식이 아닙니다.",
   DUPLICATE_STUDENT_ID: "같은 학번이 앞에 이미 있습니다.",
+  INVALID_RESIDENT: "거주자 칸을 읽을 수 없습니다. '이름(학번)' 형식인지 확인해 주세요.",
+  MISSING_HOUSE: "하우스가 비어 있습니다.",
 };
 
-const HEADERS: Record<"studentId" | "name" | "email" | "category", string[]> = {
-  studentId: ["학번", "studentid", "student_id", "student id", "id"],
-  name: ["이름", "성명", "name"],
-  email: ["메일", "이메일", "email", "e-mail", "mail"],
-  category: ["분류", "하우스", "category", "house"],
-};
+/** 거부 한 건. label 이 있으면 사유 앞에 붙인다(예: "A동 G315호: …"). 칸의 내용은 사유에 옮겨 적지 않는다. */
+export const rejection = (row: number, reason: RejectReason, label?: string): Rejected => ({
+  row, ...(label ? { label } : {}), reason, message: label ? `${label}: ${MESSAGES[reason]}` : MESSAGES[reason],
+});
+
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_ROWS = 20_000;
 
@@ -38,9 +43,9 @@ export function decodeText(buf: Uint8Array): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
-const cell = (v: unknown): string => (v === null || v === undefined ? "" : String(v).trim());
+export const cell = (v: unknown): string => (v === null || v === undefined ? "" : String(v).trim());
 
-function tableFromFile(buf: Uint8Array, fileName: string): unknown[][] {
+export function tableFromFile(buf: Uint8Array, fileName: string): unknown[][] {
   const ext = fileName.toLowerCase().split(".").pop() ?? "";
   const isZip = buf[0] === 0x50 && buf[1] === 0x4b;
   const isOle = buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0;
@@ -62,53 +67,23 @@ function tableFromFile(buf: Uint8Array, fileName: string): unknown[][] {
   throw badRequest("csv, xls, xlsx 파일만 올릴 수 있습니다.", "ROSTER_FILE_TYPE");
 }
 
-/** 파일을 행으로 바꾼다. 첫 10행 안에서 "학번" 열이 있는 머리글 행을 찾는다. row 는 파일에서 보이는 행 번호(1부터). */
-export function rowsFromFile(buf: Uint8Array, fileName: string): RawRow[] {
-  const table = tableFromFile(buf, fileName);
-  const find = (header: string[], names: string[]) => header.findIndex((h) => names.includes(h));
-  let headerAt = -1;
-  let cols = { studentId: -1, name: -1, email: -1, category: -1 };
-  for (let i = 0; i < Math.min(table.length, 10); i++) {
-    const header = (table[i] ?? []).map((h) => cell(h).toLowerCase());
-    const sid = find(header, HEADERS.studentId);
-    if (sid < 0) continue;
-    headerAt = i;
-    cols = { studentId: sid, name: find(header, HEADERS.name), email: find(header, HEADERS.email), category: find(header, HEADERS.category) };
-    break;
-  }
-  if (headerAt < 0) throw badRequest("머리글 행에서 '학번' 열을 찾을 수 없습니다.", "ROSTER_HEADER_NOT_FOUND");
-  const out: RawRow[] = [];
-  for (let i = headerAt + 1; i < table.length; i++) {
-    const r = table[i] ?? [];
-    if (r.every((v) => cell(v) === "")) continue;
-    out.push({
-      row: i + 1,
-      studentId: r[cols.studentId],
-      name: cols.name >= 0 ? r[cols.name] : "",
-      email: cols.email >= 0 ? r[cols.email] : "",
-      category: cols.category >= 0 ? r[cols.category] : "",
-    });
-  }
-  return out;
-}
-
 /** 행을 검증한다. 틀린 행은 사유와 함께 따로 돌려주고, 같은 학번은 처음 것만 받는다. */
 export function validateRows(rows: RawRow[], undergrad: RegExp): { members: Member[]; rejected: Rejected[] } {
   if (rows.length > MAX_ROWS) throw badRequest(`한 번에 ${MAX_ROWS}행까지만 올릴 수 있습니다.`, "ROSTER_TOO_LARGE");
   const members: Member[] = [];
   const rejected: Rejected[] = [];
   const seen = new Set<string>();
-  const reject = (row: number, reason: RejectReason) => rejected.push({ row, reason, message: MESSAGES[reason] });
+  const reject = (r: RawRow, reason: RejectReason) => rejected.push(rejection(r.row, reason, r.label));
   for (const r of rows) {
     const studentId = cell(r.studentId);
     const name = cell(r.name);
     const email = cell(r.email).toLowerCase();
     const category = cell(r.category);
-    if (!studentId) reject(r.row, "MISSING_STUDENT_ID");
-    else if (!undergrad.test(studentId)) reject(r.row, "INVALID_STUDENT_ID");
-    else if (!name) reject(r.row, "MISSING_NAME");
-    else if (email && !EMAIL.test(email)) reject(r.row, "INVALID_EMAIL");
-    else if (seen.has(studentId)) reject(r.row, "DUPLICATE_STUDENT_ID");
+    if (!studentId) reject(r, "MISSING_STUDENT_ID");
+    else if (!undergrad.test(studentId)) reject(r, "INVALID_STUDENT_ID");
+    else if (!name) reject(r, "MISSING_NAME");
+    else if (email && !EMAIL.test(email)) reject(r, "INVALID_EMAIL");
+    else if (seen.has(studentId)) reject(r, "DUPLICATE_STUDENT_ID");
     else {
       seen.add(studentId);
       members.push({ studentId, name: name.slice(0, 100), email: email || null, category: category || null });
@@ -123,21 +98,37 @@ export function contentHash(members: Member[]): string {
   return sha256Hex(JSON.stringify(sorted.map((m) => [m.studentId, m.name, m.email ?? "", m.category ?? ""])));
 }
 
-export type Changes = { added: number; removed: number; changed: number };
+/** emailCleared: 다른 것은 그대로인데 메일만 비게 된 사람 수 (메일 열 없이 다시 올린 경우). changed 에는 넣지 않는다. */
+export type Changes = { added: number; removed: number; changed: number; emailCleared: number };
 
 /** 앞 버전과 비교한 변경 요약 */
 export function diffMembers(prev: Member[], next: Member[]): Changes {
   const before = new Map(prev.map((m) => [m.studentId, m]));
   let added = 0;
   let changed = 0;
+  let emailCleared = 0;
   for (const m of next) {
     const b = before.get(m.studentId);
     if (!b) added++;
-    else if (b.name !== m.name || (b.email ?? "") !== (m.email ?? "") || (b.category ?? "") !== (m.category ?? "")) changed++;
+    else if (b.name !== m.name || (b.category ?? "") !== (m.category ?? "")) changed++;
+    else if (b.email && !m.email) emailCleared++;
+    else if ((b.email ?? "") !== (m.email ?? "")) changed++;
   }
   const after = new Set(next.map((m) => m.studentId));
   const removed = prev.filter((m) => !after.has(m.studentId)).length;
-  return { added, removed, changed };
+  return { added, removed, changed, emailCleared };
 }
 
-export const summaryText = (c: Changes): string => `+${c.added}, −${c.removed}${c.changed ? `, ~${c.changed}` : ""}`;
+export const summaryText = (c: Changes): string =>
+  `+${c.added}, −${c.removed}${c.changed ? `, ~${c.changed}` : ""}${c.emailCleared ? `, 메일 −${c.emailCleared}` : ""}`;
+
+export type CategoryCount = { category: string | null; count: number };
+
+/** 분류별 인원. 분류가 없는 사람은 맨 뒤에 category: null 로 센다. */
+export function categoryCounts(members: Member[]): CategoryCount[] {
+  const counts = new Map<string, number>();
+  for (const m of members) counts.set(m.category ?? "", (counts.get(m.category ?? "") ?? 0) + 1);
+  return [...counts.entries()]
+    .sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a < b ? -1 : a > b ? 1 : 0))
+    .map(([category, count]) => ({ category: category || null, count }));
+}
