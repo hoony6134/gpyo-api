@@ -1,0 +1,499 @@
+// 지표 — 인증·명부·선거·권한·심사·토큰 발급 서비스 (gpyo-api)
+// 이 DB에는 "누가 투표권을 받았는지"까지만 있고, 표의 내용은 없다.
+// 표는 gpyo-box 의 별도 DB에만 저장된다.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────── 계정 ─────────
+
+model User {
+  id                String   @id @default(cuid())
+  sub               String   @unique // 인포팀 계정 OIDC sub
+  name              String
+  email             String
+  studentId         String? // 20XX5XXX 형식만 학부생으로 인정 (시스템 설정의 정규식)
+  studentIdVerified Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  lastLoginAt       DateTime?
+
+  grants           Grant[]              @relation("GrantSubject")
+  grantsGiven      Grant[]              @relation("GrantGiver")
+  electorateLinks  ElectorateEntry[]
+  requests         EligibilityRequest[]
+  proposedActions  PendingAction[]
+  approvals        Approval[]
+  objections       Objection[]
+  trusteeOf        Trustee[]
+  openBallots      OpenBallot[]
+
+  @@index([studentId])
+}
+
+// ───────── 조직·권한 (RBAC + ACL) ─────────
+
+model Organization {
+  id        String   @id @default(cuid())
+  slug      String   @unique
+  name      String
+  createdAt DateTime @default(now())
+
+  groups    Group[]
+  events    ElectionEvent[]
+  elections Election[]
+}
+
+enum Role {
+  SYSTEM_ADMIN // 배포·설정만. 표와 명부 내용은 볼 수 없다
+  ORG_ADMIN
+  ELECTION_ADMIN
+  ROSTER_MANAGER
+  ELIGIBILITY_REVIEWER
+  TRUSTEE // 개표 위원
+  OBSERVER // 참관인
+  AUDITOR // 읽기 전용
+}
+
+enum ResourceType {
+  SYSTEM
+  ORGANIZATION
+  ELECTION_EVENT
+  ELECTION
+  GROUP
+}
+
+/// 권한 부여 한 건: (주체, 역할 또는 개별 권한, 자원, 만료)
+model Grant {
+  id           String       @id @default(cuid())
+  userId       String
+  user         User         @relation("GrantSubject", fields: [userId], references: [id])
+  role         Role? // role 과 permission 중 하나만 채운다
+  permission   String? // 예: "election.voterlist.export"
+  resourceType ResourceType
+  resourceId   String? // SYSTEM 이면 null
+  note         String? // 예: 참관인의 "기호 1 지정"
+  expiresAt    DateTime?
+  grantedById  String
+  grantedBy    User         @relation("GrantGiver", fields: [grantedById], references: [id])
+  createdAt    DateTime     @default(now())
+  revokedAt    DateTime?
+
+  @@index([userId])
+  @@index([resourceType, resourceId])
+}
+
+// ───────── 명단 (재사용 가능, 버전 관리) ─────────
+
+model Group {
+  id        String         @id @default(cuid())
+  orgId     String
+  org       Organization   @relation(fields: [orgId], references: [id])
+  name      String
+  createdAt DateTime       @default(now())
+  versions  GroupVersion[]
+
+  @@unique([orgId, name])
+}
+
+enum MemberSource {
+  UPLOAD // csv / xls / xlsx
+  MANUAL // UI에서 수동 추가
+  APPROVAL // 이의신청 승인
+}
+
+model GroupVersion {
+  id          String        @id @default(cuid())
+  groupId     String
+  group       Group         @relation(fields: [groupId], references: [id])
+  version     Int
+  source      MemberSource
+  fileName    String?
+  fileHash    String? // 올린 파일의 SHA-256. 원본 파일은 저장하지 않는다
+  memberCount Int
+  contentHash String // 정렬한 명단의 해시. 확정 시 공고에 공개
+  summary     String? // "+31, −9" 같은 변경 요약
+  createdById String
+  createdAt   DateTime      @default(now())
+  members     GroupMember[]
+  elections   Election[]
+
+  @@unique([groupId, version])
+}
+
+model GroupMember {
+  id        String       @id @default(cuid())
+  versionId String
+  version   GroupVersion @relation(fields: [versionId], references: [id])
+  studentId String
+  name      String
+  email     String?
+  category  String? // 분류 열. 예: 하우스 (G / I / S / T / C)
+  source    MemberSource
+
+  @@unique([versionId, studentId])
+  @@index([versionId, category])
+}
+
+// ───────── 선거 ─────────
+
+/// 한 번에 치르는 선거 묶음. 예: "제16대 하우스장 선거" = 하우스별 Election 5개
+model ElectionEvent {
+  id        String       @id @default(cuid())
+  orgId     String
+  org       Organization @relation(fields: [orgId], references: [id])
+  title     String
+  createdAt DateTime     @default(now())
+  elections Election[]
+}
+
+enum ElectionStatus {
+  DRAFT
+  ROSTER_REVIEW // 명부 열람·이의신청
+  FROZEN // 설정·명부 확정
+  OPEN
+  CLOSED
+  EXTENSION_PENDING // 개표 기준 미달, 연장 결정 대기
+  EXTENDED // 연장 투표 중
+  TALLY_READY // 개표 위원의 부분 복호화 수집 중
+  TALLY_HELD // 개표 보류 (오차 초과, 키 미달 등)
+  TALLIED
+  PUBLISHED // 결과 공표, 이의제기 기간
+  CONFIRMED
+  CLOSED_UNOPENED // 미개표 종결
+  CANCELLED
+}
+
+enum BallotType {
+  SECRET // 블라인드 서명 토큰 + 분리된 투표함
+  OPEN // 기명투표. OpenBallot 에 저장
+}
+
+/// 투표율 페이지를 누가 볼 수 있는가
+enum TurnoutVisibility {
+  NONE // 만들지 않음
+  ELECTORATE // 로그인했고 선거인 명부에 있는 사람만
+  PUBLIC // 로그인 없이 누구나
+}
+
+enum VoterListVisibility {
+  ADMIN_ONLY
+  OBSERVERS
+  ELECTORATE
+}
+
+model Election {
+  id       String         @id @default(cuid())
+  orgId    String
+  org      Organization   @relation(fields: [orgId], references: [id])
+  eventId  String?
+  event    ElectionEvent? @relation(fields: [eventId], references: [id])
+  title    String
+  status   ElectionStatus @default(DRAFT)
+  opensAt  DateTime
+  closesAt DateTime
+
+  ballotType          BallotType          @default(SECRET)
+  voterListVisibility VoterListVisibility @default(ADMIN_ONLY)
+  turnoutVisibility   TurnoutVisibility   @default(NONE)
+  turnoutRefreshMin   Int                 @default(10) // 0 = 실시간, -1 = 마감 후에만
+
+  /// 켜고 끌 수 있는 조건 전부. 확정(FROZEN) 후에는 바꿀 수 없고 공고에 그대로 공개한다.
+  /// 예: { quorum: {enabled, turnoutPct: 33}, onShortfall: "COMMITTEE", extension: {enabled, max: 1},
+  ///       earlyCloseOnFullTurnout, errorLimitPct: 10, revote, abstain, shuffleOptions,
+  ///       objectionHours: 24, showQuorumProgress }
+  rules         Json
+  /// 행위별 필요 승인자 수. 예: { MANUAL_APPROVAL: 1, EXTEND: 2, CLOSE_UNOPENED: 2, ... }
+  approvalRules Json @default("{}")
+
+  // 명부: 확정 시 GroupVersion 에서 ElectorateEntry 로 스냅숏
+  groupVersionId String?
+  groupVersion   GroupVersion? @relation(fields: [groupVersionId], references: [id])
+  categoryFilter String? // 예: "G" — 분류 열로 나눠 만든 선거
+  frozenAt       DateTime?
+  rosterHash     String? // 스냅숏 명부 해시 (공개)
+
+  // 여기에는 공개 키만 둔다. 발급 서명 비밀키는 IssuerKey 에 암호화해 둔다.
+  // 복호화 키는 어디에도 없다: 개표 위원 각자가 자기 기기에서 만든 키의 공개키를 곱한 것이 선거 공개키다 (n-of-n)
+  issuerPublicKey     String? // RSA 법 n (16진)
+  encryptionPublicKey String? // h = ∏ hᵢ (16진)
+  /// 확정할 때 만들어 투표함에 등록한 ElectionJson (gpyo-crypto). 개표 때 게시판의 것과 같은지 대조한다.
+  electionJson        Json?
+  createdById         String?
+
+  // 재선거·후속 선거
+  parentElectionId String?
+  parent           Election?  @relation("Followup", fields: [parentElectionId], references: [id])
+  followups        Election[] @relation("Followup")
+
+  createdAt DateTime @default(now())
+
+  contests   Contest[]
+  extensions Extension[]
+  electorate ElectorateEntry[]
+  trustees   Trustee[]
+  requests   EligibilityRequest[]
+  actions    PendingAction[]
+  objections Objection[]
+  openBallots OpenBallot[]
+  result     TallyResult?
+  issuerKey  IssuerKey?
+  turnout    TurnoutSnapshot?
+
+  @@index([orgId, status])
+  @@index([eventId])
+}
+
+enum ContestType {
+  SINGLE // 1명 선택
+  YES_NO // 찬반
+  RANKED // 순위투표
+}
+
+model Contest {
+  id         String      @id @default(cuid())
+  electionId String
+  election   Election    @relation(fields: [electionId], references: [id])
+  title      String
+  type       ContestType
+  order      Int         @default(0)
+  winRule    Json? // 당선·가결 기준. 예: { kind: "PLURALITY" } / { kind: "MAJORITY_OF_VOTES" }
+  options    Option[]
+}
+
+model Option {
+  id        String  @id @default(cuid())
+  contestId String
+  contest   Contest @relation(fields: [contestId], references: [id])
+  order     Int     @default(0) // ElectionJson.contests[].options 의 순서
+  number    Int? // 기호
+  label     String
+  detail    Json? // 소속, 공약 링크 등
+
+  @@unique([contestId, number])
+}
+
+model Extension {
+  id         String   @id @default(cuid())
+  electionId String
+  election   Election @relation(fields: [electionId], references: [id])
+  round      Int
+  startsAt   DateTime
+  endsAt     DateTime
+  actionId   String? // 다자 승인으로 확정된 경우
+  createdAt  DateTime @default(now())
+
+  @@unique([electionId, round])
+}
+
+/// 선거별 명부 스냅숏 = 선거인 명부. 투표권 발급 기록이 곧 투표자 명단이다.
+model ElectorateEntry {
+  id         String       @id @default(cuid())
+  electionId String
+  election   Election     @relation(fields: [electionId], references: [id])
+  studentId  String
+  name       String
+  email      String?
+  category   String?
+  source     MemberSource
+  userId     String? // 로그인해서 연결된 계정
+  user       User?        @relation(fields: [userId], references: [id])
+
+  tokenIssuedAt DateTime? // 발급 = 투표한 것으로 본다. 어떤 표인지는 알 수 없다
+  reissueCount  Int       @default(0)
+  /// 사후에 무자격으로 확인된 경우. 표는 빼지 않고 오차로만 센다 (8.6절)
+  ineligibleAt     DateTime?
+  ineligibleReason String?
+
+  @@unique([electionId, studentId])
+  @@index([electionId, tokenIssuedAt])
+  @@index([userId])
+}
+
+model Trustee {
+  id               String    @id @default(cuid())
+  electionId       String
+  election         Election  @relation(fields: [electionId], references: [id])
+  userId           String
+  user             User      @relation(fields: [userId], references: [id])
+  index            Int // 위원 번호 (0부터). 키 증명의 문맥과 ElectionJson.trustees 의 순서
+  publicKey        String? // hᵢ = g^xᵢ. 위원의 기기에서 만들어 공개키만 올린다
+  keyProof         Json? // 비밀키를 안다는 증명 (c, z)
+  keySubmittedAt   DateTime? // 전원이 제출해야 선거를 확정할 수 있다
+  decryptedAt      DateTime? // 합계의 부분 복호화 제출
+  keyDestroyedAt   DateTime? // 미개표 종결 시 본인이 파기를 확인
+
+  @@unique([electionId, userId])
+  @@unique([electionId, index])
+}
+
+/// 선거별 RSA 발급 키의 비밀 지수. 환경 변수 ISSUER_KEK 로 AES-256-GCM 암호화한 값만 둔다.
+/// 평문 비밀키는 DB에 두지 않는다. 형식: "v1.<iv>.<tag>.<암호문>" (base64url), AAD = 선거 id
+model IssuerKey {
+  electionId String   @id
+  election   Election @relation(fields: [electionId], references: [id])
+  enc        String
+  createdAt  DateTime @default(now())
+}
+
+/// 투표율 페이지에 보여 주는 값. turnoutRefreshMin 주기로만 다시 계산한다.
+model TurnoutSnapshot {
+  electionId String   @id
+  election   Election @relation(fields: [electionId], references: [id])
+  electorate Int
+  voted      Int
+  computedAt DateTime
+}
+
+// ───────── 심사·다자 승인 ─────────
+
+enum RequestKind {
+  NOT_ON_ROSTER
+  WRONG_CATEGORY
+  REISSUE_TOKEN
+  OTHER
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model EligibilityRequest {
+  id            String        @id @default(cuid())
+  electionId    String
+  election      Election      @relation(fields: [electionId], references: [id])
+  userId        String
+  user          User          @relation(fields: [userId], references: [id])
+  kind          RequestKind
+  reason        String?
+  attachmentKey String? // 증빙 파일 저장 키
+  status        RequestStatus @default(PENDING)
+  applyToGroup  Boolean       @default(false) // 원본 명단에도 반영
+  actionId      String?       @unique
+  action        PendingAction? @relation(fields: [actionId], references: [id])
+  createdAt     DateTime      @default(now())
+  decidedAt     DateTime?
+
+  @@index([electionId, status])
+}
+
+enum ActionKind {
+  MANUAL_APPROVAL // 명부 추가·제외
+  ROSTER_CHANGE_AFTER_FREEZE
+  EXTEND
+  EARLY_CLOSE
+  CANCEL
+  CLOSE_UNOPENED
+  INVALIDATE
+  EXPORT_VOTER_LIST
+  FREEZE
+}
+
+enum ActionStatus {
+  PENDING
+  EXECUTED
+  REJECTED
+  EXPIRED
+}
+
+/// 다자 승인이 필요한 행위. 필요한 수만큼 Approval 이 모이면 실행된다. 발의자는 세지 않는다.
+model PendingAction {
+  id                String       @id @default(cuid())
+  electionId        String
+  election          Election     @relation(fields: [electionId], references: [id])
+  kind              ActionKind
+  payload           Json
+  proposerId        String
+  proposer          User         @relation(fields: [proposerId], references: [id])
+  requiredApprovals Int
+  status            ActionStatus @default(PENDING)
+  createdAt         DateTime     @default(now())
+  expiresAt         DateTime?
+  executedAt        DateTime?
+  approvals         Approval[]
+  request           EligibilityRequest?
+
+  @@index([electionId, status])
+}
+
+model Approval {
+  id         String        @id @default(cuid())
+  actionId   String
+  action     PendingAction @relation(fields: [actionId], references: [id])
+  approverId String
+  approver   User          @relation(fields: [approverId], references: [id])
+  approve    Boolean
+  note       String // 사유 필수
+  createdAt  DateTime      @default(now())
+
+  @@unique([actionId, approverId])
+}
+
+model Objection {
+  id         String   @id @default(cuid())
+  electionId String
+  election   Election @relation(fields: [electionId], references: [id])
+  userId     String
+  user       User     @relation(fields: [userId], references: [id])
+  body       String
+  resolution String?
+  createdAt  DateTime @default(now())
+  resolvedAt DateTime?
+}
+
+// ───────── 기명투표 (BallotType.OPEN 일 때만) ─────────
+
+model OpenBallot {
+  id         String   @id @default(cuid())
+  electionId String
+  election   Election @relation(fields: [electionId], references: [id])
+  userId     String
+  user       User     @relation(fields: [userId], references: [id])
+  choices    Json
+  createdAt  DateTime @default(now())
+
+  @@unique([electionId, userId])
+}
+
+// ───────── 결과·기록 ─────────
+
+model TallyResult {
+  id              String   @id @default(cuid())
+  electionId      String   @unique
+  election        Election @relation(fields: [electionId], references: [id])
+  electorateCount Int
+  issuedCount     Int
+  ballotCount     Int
+  ineligibleCount Int      @default(0)
+  errorRatePct    Decimal  @db.Decimal(6, 3)
+  /// 무자격 표가 가장 불리하게 들어갔다고 가정해도 결과가 같은지
+  robustToError   Boolean
+  counts          Json // 선택지별 득표
+  outcome         Json // 당선·가결 판정
+  boardHeadHash   String // 집계에 쓴 공개 게시판의 마지막 체인 해시
+  publishedAt     DateTime?
+  confirmedAt     DateTime?
+}
+
+/// 삭제·수정하지 않는다. 각 행은 앞 행의 해시를 포함한다.
+model AuditLog {
+  seq          BigInt   @id @default(autoincrement())
+  at           DateTime @default(now())
+  actorId      String? // 시스템 동작이면 null
+  action       String // 예: "election.freeze", "voterlist.export.denied"
+  resourceType String
+  resourceId   String?
+  detail       Json?
+  prevHash     String
+  hash         String   @unique
+
+  @@index([resourceType, resourceId])
+  @@index([actorId])
+}
