@@ -205,6 +205,8 @@ export class ElectionsService {
         where: { id: t.id },
         data: { publicKey: body.h, keyProof: { c: body.pok.c, z: body.pok.z }, keySubmittedAt: this.clock.now() },
       });
+      // 다른 키로 맡겨 둔 보관분은 이제 쓸모가 없다
+      await tx.trusteeKeyEscrow.deleteMany({ where: { trusteeId: t.id, publicKey: { not: body.h } } });
       await this.audit.append({ actorId: user.id, action: "election.trustee.key", resourceType: "ELECTION", resourceId: id, detail: { index: t.index, h: body.h } }, tx);
       return { id, status: "DRAFT" };
     });

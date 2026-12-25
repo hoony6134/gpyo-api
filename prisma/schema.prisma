@@ -32,6 +32,7 @@ model User {
   approvals        Approval[]
   objections       Objection[]
   trusteeOf        Trustee[]
+  keyVault         KeyVault?
   openBallots      OpenBallot[]
 
   @@index([studentId])
@@ -357,9 +358,48 @@ model Trustee {
   keySubmittedAt   DateTime? // 전원이 제출해야 선거를 확정할 수 있다
   decryptedAt      DateTime? // 합계의 부분 복호화 제출
   keyDestroyedAt   DateTime? // 미개표 종결 시 본인이 파기를 확인
+  escrows          TrusteeKeyEscrow[]
 
   @@unique([electionId, userId])
   @@unique([electionId, index])
+}
+
+/// 개표 위원의 키 보관소. 계정마다 하나이고, 잠금 수단(패스키 하나, 복구 문구 하나)의 공개 정보만 둔다.
+/// 패스키의 PRF 출력, 복구 문구, 위원의 비밀키는 서버에 오지 않는다.
+model KeyVault {
+  userId              String    @id
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  passkeyCredentialId String? // WebAuthn 자격 증명 id (base64url). 서버 로그인에는 쓰지 않는다
+  passkeyPrfSalt      String? // PRF 확장의 입력 (base64url 32바이트)
+  passkeyGen          Int       @default(0) // 패스키를 바꿀 때마다 1씩 오른다
+  passkeySetAt        DateTime?
+  phrasePublicKey     String // 복구 문구에서 나온 X25519 공개키 (base64url 32바이트)
+  phraseTag           String? // 패스키로 만든 공개키의 인증값. 서버가 공개키를 바꿔치기하면 브라우저가 알아챈다
+  phraseGen           Int       @default(1)
+  phraseSetAt         DateTime
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+}
+
+/// 암호화해 맡긴 위원 비밀키. 본인의 패스키나 복구 문구로만 풀린다.
+/// 위원 지정을 다시 하면 Trustee 와 함께 지워진다.
+model TrusteeKeyEscrow {
+  id                String    @id @default(cuid())
+  trusteeId         String
+  trustee           Trustee   @relation(fields: [trusteeId], references: [id], onDelete: Cascade)
+  userId            String // trustee.userId 와 같다 (내 보관분을 한 번에 찾으려고 둔다)
+  electionId        String
+  publicKey         String // 이 비밀키의 공개키 hᵢ (16진)
+  passkeyWrap       Json? // { v, salt, iv, ct } 계정에 패스키가 있으면 반드시 있다
+  phraseWrap        Json // { v, epk, iv, ct }
+  passkeyVerifiedAt DateTime? // 본인이 실제로 풀어 본 마지막 시각
+  phraseVerifiedAt  DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([trusteeId, publicKey])
+  @@index([userId])
+  @@index([electionId])
 }
 
 /// 선거별 RSA 발급 키의 비밀 지수. 환경 변수 ISSUER_KEK 로 AES-256-GCM 암호화한 값만 둔다.
