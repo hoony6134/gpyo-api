@@ -1,0 +1,94 @@
+# gpyo-api
+
+지표(Jipyo, GIST 학부 전자투표)의 **인증·명부·선거·권한·투표권 발급** 서비스입니다. NestJS + Prisma(PostgreSQL), Node 22.
+
+- 로그인(인포팀 계정 OIDC ID 토큰 검증 → 세션 JWT), 권한(RBAC + ACL), 명단 올리기와 버전 관리, 선거 초안·확정·종료·개표 결과 저장·공표, 투표율, 감사 로그를 맡습니다.
+- 비밀투표의 투표권은 은닉 서명으로 발급합니다. 이 서비스는 가려진 값에만 서명하고, 가려진 값도 서명도 저장하지 않습니다. **이 DB에는 "누가 투표권을 받았는지"까지만 있고 표의 내용은 없습니다.** 표는 다른 저장소·다른 DB인 [gpyo-box](../gpyo-box)에만 있습니다.
+- 표를 열 수 있는 키는 이 서비스에 없습니다. 개표는 투표함의 공개 게시판을 받아 `gpyo-crypto` 의 `verifyBoard` 로 전부 다시 검증한 뒤 결과만 저장합니다.
+- HTTP 규약은 [gpyo-docs/API.md](../gpyo-docs/API.md), 암호 규약은 [gpyo-crypto/PROTOCOL.md](../gpyo-crypto/PROTOCOL.md) 입니다. 암호 코드는 여기서 다시 구현하지 않고 `gpyo-crypto` 를 그대로 씁니다.
+
+## 실행
+
+`gpyo-crypto` 는 아직 npm 에 올리지 않아 `file:../gpyo-crypto` 의존성입니다. 두 저장소를 같은 폴더에 나란히 두고, `gpyo-crypto` 를 먼저 빌드합니다.
+
+```sh
+(cd ../gpyo-crypto && npm ci)      # dist/ 를 만든다
+npm ci
+cp .env.example .env               # 값을 채운다 (아래 표)
+npm run db:migrate                 # prisma migrate deploy (.env 를 읽는다)
+npm run build
+node --env-file=.env dist/main.js  # http://localhost:3001/v1
+```
+
+OpenAPI 문서는 `GET /v1/docs-json` 입니다(웹 앱이 이 문서로 타입을 만듭니다).
+
+## 환경 변수
+
+| 이름 | 설명 |
+|---|---|
+| `DATABASE_URL` | 이 서비스 전용 PostgreSQL |
+| `PORT` | 기본 3001 |
+| `WEB_ORIGIN` | CORS 로 허용할 출처(gpyo-web). 쉼표로 여러 개 |
+| `AUTH_MODE` | `oidc`(기본) 또는 `dev`. `dev` 일 때만 `POST /v1/auth/dev-login` 이 열립니다. 운영에서는 `oidc` |
+| `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL` | 인포팀 계정의 발급자, 클라이언트 id, JWKS 주소 |
+| `OIDC_STUDENT_ID_CLAIM`, `OIDC_STUDENT_ID_VERIFIED_CLAIM`, `OIDC_NAME_CLAIM`, `OIDC_EMAIL_CLAIM` | ID 토큰의 클레임 이름. 기본 `student_id`, `is_student_id_verified`, `name`, `email` |
+| `SESSION_SECRET` | 세션 JWT(HS256) 서명 비밀값, 32자 이상 |
+| `SESSION_TTL_MIN` | 세션 유효 시간(분). 기본 720 |
+| `SYSTEM_ADMIN_SUBS` | 처음 로그인할 때 시스템 관리자가 되는 OIDC `sub` (쉼표로 구분) |
+| `UNDERGRAD_REGEX` | 학부생 학번 형식. 기본 `^20\d{2}5\d{3}$` |
+| `ISSUER_KEK` | 선거별 RSA 발급 키의 비밀값을 감싸는 AES-256-GCM 키. 16진 64자 |
+| `BOX_URL`, `BOX_PUBLIC_URL` | 투표함 주소(이 서비스가 부르는 주소 / 브라우저에 알려 주는 주소) |
+| `BOX_SIGNING_KEY` | 투표함 내부 호출 서명용 Ed25519 비밀키. 16진 64자. `npm run box-key` 로 키 쌍을 만들고 공개키를 gpyo-box 의 `API_VERIFY_KEY` 에 넣습니다 |
+
+인포팀 계정의 실제 발급자·클레임 이름은 클라이언트 등록 때 확인해 채워야 합니다. 지금까지는 로컬에서 만든 JWKS 로만 시험했습니다.
+
+## 시험
+
+실제 PostgreSQL 에 HTTP 로 요청하는 e2e 시험입니다. 투표함만 프로세스 안의 가짜로 바꿉니다.
+
+```sh
+npm run db:test:start   # PostgreSQL 16 을 127.0.0.1:54331 에 띄운다 (데이터는 $TMPDIR/gpyo-api-testdb)
+npm test                # 빌드 → 마이그레이션 → node --test
+npm run db:test:stop
+npm run typecheck && npm run lint
+```
+
+다른 DB 를 쓰려면 `DATABASE_URL` 을 주면 됩니다. **시험은 그 DB 의 모든 표를 비웁니다.**
+
+## 구조
+
+```
+prisma/           스키마와 마이그레이션 (감사 로그 수정·삭제를 막는 트리거 포함)
+src/auth          OIDC ID 토큰 검증, 세션 JWT, 문지기(AccessGuard)
+src/rbac          역할·권한, 조직·권한 부여·감사 로그 조회
+src/rosters       명단 파일 읽기(csv UTF-8/CP949, xls, xlsx)·검증·버전
+src/elections     초안, 개표 위원 키, 확정, 투표권 발급, 투표율, 개표 결과, 공표
+src/box           투표함 호출(Ed25519 서명)
+src/audit         해시로 이어진 감사 로그
+api/index.ts      Vercel 함수 진입점
+```
+
+지켜야 할 것 몇 가지:
+
+- **투표권 발급은 한 사람에게 한 번.** `tokenIssuedAt IS NULL` 조건의 UPDATE 한 번으로 확인과 기록을 함께 합니다. 응답을 받지 못한 경우의 재발급 절차는 아직 없습니다.
+- **발급 키.** 선거를 확정할 때 RSA-2048 키를 만들고, 비밀 지수는 `ISSUER_KEK` 로 암호화해 `IssuerKey` 표에 둡니다(AAD = 선거 id).
+- **감사 로그.** 관리 행위와 거부된 시도를 모두 적습니다. 각 행은 앞 행의 해시를 포함하고(`GET /v1/audit/verify` 로 전체를 다시 계산), 학번·이름 대신 내부 id 만 적습니다. 투표권 발급은 "이 선거에서 한 건"만 적습니다.
+- **상태.** DB 에는 `DRAFT / FROZEN / TALLIED / PUBLISHED` 만 저장하고 `OPEN / CLOSED` 는 시각으로 정합니다.
+
+## API.md 에 더하거나 다르게 한 것
+
+- 더한 경로: `POST/GET /orgs`, `POST/GET /grants`, `DELETE /grants/:id`, `GET /users?studentId=`, `GET /orgs/:org/groups`, `GET /groups/:id/versions`, `GET /audit/verify`, `GET /docs-json`. 조직과 권한을 줄 방법이 규약에 없어서 넣었습니다.
+- `GET /elections/:id` 의 `election` 은 확정 전에는 `null` 입니다. `me` 에 `trustee: { index, keySubmitted }` 와 `permissions` 를 더했습니다. 초안의 설정은 `GET /elections/:id/admin` 에 있습니다.
+- `POST /groups/:id/versions` 응답에 `versionId`, `changes`, 거부 행의 `message` 를 더했고 `?dryRun=true` 로 미리 볼 수 있습니다. 같은 학번이 두 번 나오면 처음 것만 받습니다.
+- `GET /elections/:id/admin` 은 어느 위원이 복호화를 냈는지 알려 주지 못합니다(투표함만 압니다). 투표함의 표 수와 상태만 전합니다.
+- 투표율: 갱신 주기가 "마감 후에만"(-1)이면 마감 전에는 `pct`, `quorumMet`, `updatedAt` 이 `null` 입니다. 선거인 30명 미만이고 투표율을 공개하는 선거는 실시간(0)으로 확정할 수 없습니다.
+- 문항 유형은 하나 고르기(`SINGLE`)와 찬반(`YES_NO`)만 됩니다. 기권은 선택지로 넣습니다.
+- 연장, 미개표 종결, 이의신청, 다자 승인, 기명투표, 자격 심사, 토큰 재발급은 스키마만 있습니다.
+
+## 배포 (Vercel)
+
+`vercel.json` 과 `api/index.ts` 를 두었지만 **Vercel 에서 실제로 배포해 보지는 않았습니다.** 로컬에서는 `dist/serverless.js` 의 핸들러가 동작하는 것만 확인했습니다. `file:../gpyo-crypto` 의존성은 Vercel 빌드에서 풀리지 않으므로, 배포하려면 `gpyo-crypto` 를 npm(또는 git) 의존성으로 바꿔야 합니다. 확정·개표 요청은 수 초가 걸릴 수 있습니다(RSA 키 생성, 게시판 전체 검증).
+
+## 라이선스
+
+AGPL-3.0-only
