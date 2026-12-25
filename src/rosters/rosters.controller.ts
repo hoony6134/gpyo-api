@@ -81,6 +81,7 @@ export class VersionDto {
   @ApiProperty() contentHash!: string;
   @ApiProperty({ type: String, nullable: true }) summary!: string | null;
   @ApiProperty({ format: "date-time" }) createdAt!: Date;
+  @ApiProperty({ type: [CategoryCountDto], description: "분류별 인원. 분류가 없는 명단이면 빈 배열" }) categories!: CategoryCountDto[];
 }
 
 export class MemberDto {
@@ -145,11 +146,19 @@ export class RostersController {
   @RequirePerm("group.use", "GROUP", "id")
   @ApiOkResponse({ type: [VersionDto] })
   async listVersions(@Param("id") groupId: string): Promise<VersionDto[]> {
-    return this.prisma.groupVersion.findMany({
+    const versions = await this.prisma.groupVersion.findMany({
       where: { groupId },
       orderBy: { version: "desc" },
       select: { id: true, version: true, source: true, fileName: true, memberCount: true, contentHash: true, summary: true, createdAt: true },
     });
+    // 선거를 만들 때 분류로 거르면 몇 명이 되는지 미리 보여 주려고 분류별 인원을 함께 준다
+    const counts = await this.prisma.groupMember.groupBy({
+      by: ["versionId", "category"], where: { versionId: { in: versions.map((v) => v.id) }, category: { not: null } }, _count: { _all: true },
+    });
+    return versions.map((v) => ({
+      ...v,
+      categories: counts.filter((c) => c.versionId === v.id).map((c) => ({ category: c.category!, count: c._count._all })).sort((x, y) => x.category.localeCompare(y.category)),
+    }));
   }
 
   /**

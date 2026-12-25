@@ -123,6 +123,9 @@ describe("명단 올리기", () => {
     assert.equal(r.body.summary, "+3, −0");
     assert.deepEqual(r.body.rejected, []);
     assert.match(r.body.contentHash, /^[0-9a-f]{64}$/);
+    // 버전 목록은 분류별 인원을 함께 준다
+    const listed = await ctx.call("GET", `/groups/${groupId}/versions`, { token: t() });
+    assert.deepEqual(listed.body[0].categories, [{ category: "G", count: 2 }, { category: "I", count: 1 }]);
     const v = await ctx.prisma.groupVersion.findUniqueOrThrow({ where: { id: r.body.versionId } });
     assert.equal(v.fileName, "거주자.csv");
     assert.equal(v.source, "UPLOAD");
