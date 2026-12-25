@@ -146,6 +146,16 @@ describe("명단 올리기", () => {
       { studentId: sid(1), name: "김지스트", email: "one@gm.gist.ac.kr", category: "G" },
       { studentId: sid(2), name: "이지스트", email: null, category: "I" },
     ]);
+
+    // 검색은 불러온 쪽이 아니라 명단 전체에서 한다: 한 쪽에 한 명씩만 받아도 뒤쪽 사람이 나온다
+    const byId = await ctx.call("GET", `/groups/${groupId}/versions/1/members?pageSize=1&q=${sid(3)}`, { token: t() });
+    assert.equal(byId.body.total, 1);
+    assert.equal(byId.body.items[0].studentId, sid(3));
+    const byName = await ctx.call("GET", `/groups/${groupId}/versions/1/members?pageSize=1&q=${encodeURIComponent("이지")}`, { token: t() });
+    assert.deepEqual(byName.body.items.map((m: { studentId: string }) => m.studentId), [sid(2)]);
+    assert.equal(byName.body.total, 1);
+    const none = await ctx.call("GET", `/groups/${groupId}/versions/1/members?q=${encodeURIComponent("없는사람")}`, { token: t() });
+    assert.equal(none.body.total, 0);
   });
 
   const sheet = [
@@ -232,7 +242,7 @@ describe("명단 올리기", () => {
     const created = await ctx.prisma.auditLog.findMany({ where: { action: "roster.version.create", resourceId: groupId }, orderBy: { seq: "asc" } });
     assert.equal(created.length, 3);
     assert.match((created[0].detail as { fileHash: string }).fileHash, /^[0-9a-f]{64}$/);
-    assert.equal(await ctx.prisma.auditLog.count({ where: { action: "roster.members.view", resourceId: groupId } }), 1);
+    assert.equal(await ctx.prisma.auditLog.count({ where: { action: "roster.members.view", resourceId: groupId } }), 4, "쪽 보기 한 번과 검색 세 번");
     // 감사 로그에는 학번·이름을 적지 않는다
     const all = JSON.stringify(await ctx.prisma.auditLog.findMany({ select: { detail: true } }));
     assert.ok(!all.includes(sid(1)) && !all.includes("김지스트"));

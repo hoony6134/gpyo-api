@@ -244,13 +244,19 @@ export class RostersController {
     @Param("v") v: string,
     @Query("page") pageQ?: string,
     @Query("pageSize") sizeQ?: string,
+    @Query("q") qQ?: string,
   ): Promise<MembersPage> {
     const version = /^\d+$/.test(v) ? await this.prisma.groupVersion.findUnique({ where: { groupId_version: { groupId, version: Number(v) } } }) : null;
     if (!version) throw notFound("명단 버전을 찾을 수 없습니다.");
     const page = Math.max(Number(pageQ) || 1, 1);
     const pageSize = Math.min(Math.max(Number(sizeQ) || 50, 1), 200);
+    // 검색어는 학번이나 이름의 일부. 명단 전체에서 찾는다(화면에 불러온 쪽만이 아니라).
+    const q = (qQ ?? "").trim().slice(0, 40);
+    const where = q
+      ? { versionId: version.id, OR: [{ studentId: { contains: q } }, { name: { contains: q, mode: "insensitive" as const } }] }
+      : { versionId: version.id };
     const items = await this.prisma.groupMember.findMany({
-      where: { versionId: version.id },
+      where,
       orderBy: { studentId: "asc" },
       skip: (page - 1) * pageSize,
       take: pageSize,
@@ -258,8 +264,9 @@ export class RostersController {
     });
     await this.audit.append({
       actorId: user.id, action: "roster.members.view", resourceType: "GROUP", resourceId: groupId,
-      detail: { versionId: version.id, page, pageSize },
+      detail: { versionId: version.id, page, pageSize, searched: !!q },
     });
-    return { items, total: version.memberCount, page, pageSize };
+    const total = q ? await this.prisma.groupMember.count({ where }) : version.memberCount;
+    return { items, total, page, pageSize };
   }
 }
