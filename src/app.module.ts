@@ -1,0 +1,35 @@
+import { Module } from "@nestjs/common";
+import { APP_GUARD } from "@nestjs/core";
+import { AuditService } from "./audit/audit.service.js";
+import { AccessGuard } from "./auth/access.guard.js";
+import { AuthController } from "./auth/auth.controller.js";
+import { AuthService } from "./auth/auth.service.js";
+import { BoxClient, HttpBoxClient } from "./box/box-client.js";
+import { Clock } from "./common/clock.js";
+import { AppConfig, loadConfig } from "./common/config.js";
+import { PrismaService } from "./common/prisma.service.js";
+import { ElectionAdminController, VoterController } from "./elections/elections.controller.js";
+import { ElectionsService } from "./elections/elections.service.js";
+import { TallyService } from "./elections/tally.service.js";
+import { VotingService } from "./elections/voting.service.js";
+import { AdminController } from "./rbac/admin.controller.js";
+import { RbacService } from "./rbac/rbac.service.js";
+import { RostersController } from "./rosters/rosters.controller.js";
+
+@Module({
+  controllers: [AuthController, AdminController, RostersController, VoterController, ElectionAdminController],
+  providers: [
+    { provide: AppConfig, useFactory: () => loadConfig() },
+    { provide: BoxClient, useClass: HttpBoxClient },
+    { provide: APP_GUARD, useClass: AccessGuard },
+    Clock,
+    PrismaService,
+    AuditService,
+    AuthService,
+    RbacService,
+    ElectionsService,
+    VotingService,
+    TallyService,
+  ],
+})
+export class AppModule {}
