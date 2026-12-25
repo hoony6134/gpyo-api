@@ -161,6 +161,20 @@ export class LifecycleService {
     const log = (action: string, detail: Record<string, unknown>) =>
       this.audit.append({ actorId: ctx.actorId, action, resourceType: "ELECTION", resourceId: e.id, detail: { ...detail, ...by } }, tx);
 
+    // 선거가 끝나면 그 안에서 기다리던 일도 끝낸다: 승인을 기다리던 요청은 만료하고, 심사를 기다리던 이의신청은 닫는다.
+    // 끝난 선거의 명부에 사람을 넣거나 기간을 늘릴 일은 없다.
+    const endPending = async () => {
+      const actions = await tx.pendingAction.updateMany({
+        where: { electionId: e.id, status: "PENDING", ...(ctx.actionId ? { id: { not: ctx.actionId } } : {}) }, data: { status: "EXPIRED" },
+      });
+      const requests = await tx.eligibilityRequest.updateMany({ where: { electionId: e.id, status: "PENDING" }, data: { status: "REJECTED", decidedAt: now } });
+      if (actions.count + requests.count > 0)
+        await this.audit.append({
+          actorId: null, action: "election.pending.close", resourceType: "ELECTION", resourceId: e.id,
+          detail: { reason: "ELECTION_ENDED", actions: actions.count, requests: requests.count },
+        }, tx);
+    };
+
     switch (kind) {
       case "EXTEND": {
         const closesAt = new Date(p.closesAt!);
@@ -185,6 +199,7 @@ export class LifecycleService {
       }
       case "CANCEL": {
         await tx.election.update({ where: { id: e.id }, data: { status: "CANCELLED", endedAt: now, endedReason: p.reason } });
+        await endPending();
         // 확정한 비밀투표는 투표함에도 있다. 닫아서 표와 복호화를 더 받지 않게 한다. 표는 열지 않는다.
         if (secret && e.status !== "DRAFT") await this.box.seal(e.id);
         await log("election.cancel", { from: effectiveStatus(e, now) });
@@ -194,12 +209,14 @@ export class LifecycleService {
         const turnout = await counts(tx, e);
         const q = quorumOf(e.rules as Rules, turnout.electorate, votedOf(turnout));
         await tx.election.update({ where: { id: e.id }, data: { status: "CLOSED_UNOPENED", endedAt: now, endedReason: p.reason } });
+        await endPending();
         if (secret) await this.box.seal(e.id);
         await log("election.close_unopened", { ...turnout, quorumPct: q.quorumPct, quorumMet: q.quorumMet });
         return {};
       }
       case "INVALIDATE": {
         await tx.election.update({ where: { id: e.id }, data: { status: "INVALIDATED", endedAt: now, endedReason: p.reason } });
+        await endPending();
         await log("election.invalidate", { from: e.status });
         return {};
       }

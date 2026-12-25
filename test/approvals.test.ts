@@ -95,6 +95,24 @@ describe("다자 승인", () => {
     assert.equal((await ctx.prisma.auditLog.findFirstOrThrow({ where: { resourceId: d.electionId, action: "election.close" } })).actorId, b.id);
   });
 
+  it("선거가 취소되면 그 선거에서 기다리던 승인 요청과 이의신청도 닫힌다", async () => {
+    const { d, E } = await open({ rules: { revote: false, allowEarlyClose: true }, approvalRules: { EARLY_CLOSE: 2 } });
+    const p = await ctx.call("POST", `${E}/close`, { token: a.token, body: { reason: "전원 투표 완료" } });
+    assert.equal(p.body.action.status, "PENDING");
+    const outsider = await ctx.login(sid(88));
+    const req = await ctx.prisma.eligibilityRequest.create({ data: { electionId: d.electionId, userId: outsider.id, kind: "NOT_ON_ROSTER", reason: "명부에 없어요" } });
+    const cancel = await ctx.call("POST", `${E}/cancel`, { token: a.token, body: { reason: "후보 사퇴" } });
+    assert.equal(cancel.status, 200);
+    assert.equal((await ctx.prisma.election.findUniqueOrThrow({ where: { id: d.electionId } })).status, "CANCELLED");
+    assert.equal((await ctx.prisma.pendingAction.findUniqueOrThrow({ where: { id: p.body.action.id } })).status, "EXPIRED");
+    const closed = await ctx.prisma.eligibilityRequest.findUniqueOrThrow({ where: { id: req.id } });
+    assert.equal(closed.status, "REJECTED");
+    assert.ok(closed.decidedAt);
+    assert.equal((await ctx.call("POST", `${E}/actions/${p.body.action.id}/approve`, { token: b.token, body: {} })).body.code, "ACTION_ALREADY_DECIDED");
+    const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { resourceId: d.electionId, action: "election.pending.close" } });
+    assert.deepEqual(log.detail, { reason: "ELECTION_ENDED", actions: 1, requests: 1 });
+  });
+
   it("한 사람이 반려하면 끝나고, 발의자는 요청을 거둘 수 있다", async () => {
     const { d, E } = await open({ approvalRules: { CANCEL: 2 } });
     const p = await ctx.call("POST", `${E}/cancel`, { token: a.token, body: { reason: "후보 사퇴" } });
