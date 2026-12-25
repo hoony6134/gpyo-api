@@ -72,12 +72,17 @@ export class ReviewItemDto extends MyRequestDto {
   @ApiProperty({ description: "내가 낸 신청이면 true. 스스로 처리할 수 없다" }) mine!: boolean;
   @ApiProperty({ description: "지금 승인할 수 있는지 (대기 중이고, 선거가 확정됐고, 투표가 끝나지 않았고, 내 신청이 아님)" }) approvable!: boolean;
   @ApiProperty({ type: String, nullable: true, description: "처리한 사람의 이름" }) decidedBy!: string | null;
+  @ApiProperty({ description: "지금까지 모인 승인 수" }) approvals!: number;
+  @ApiProperty({ description: "명부에 넣는 데 필요한 승인자 수 (선거 설정)" }) requiredApprovals!: number;
+  @ApiProperty({ description: "내가 이미 승인했고 다른 심사자를 기다리는 중" }) approvedByMe!: boolean;
 }
 
 export class DecisionResponse {
   @ApiProperty() id!: string;
-  @ApiProperty({ enum: ["APPROVED", "REJECTED"] }) status!: string;
-  @ApiPropertyOptional({ description: "승인 뒤의 선거인 수 (승인일 때만)" }) electorate?: number;
+  @ApiProperty({ enum: ["APPROVED", "REJECTED", "PENDING"], description: "PENDING 이면 승인이 더 필요하다" }) status!: string;
+  @ApiPropertyOptional({ description: "지금까지 모인 승인 수 (승인자 수가 2 이상인 선거에서만)" }) approvals?: number;
+  @ApiPropertyOptional({ description: "필요한 승인자 수 (승인자 수가 2 이상인 선거에서만)" }) requiredApprovals?: number;
+  @ApiPropertyOptional({ description: "승인 뒤의 선거인 수 (명부에 들어갔을 때만)" }) electorate?: number;
 }
 
 export class RequestSummary {

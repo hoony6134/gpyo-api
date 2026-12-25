@@ -5,7 +5,7 @@ import type { RequestUser } from "../auth/decorators.js";
 import { Clock } from "../common/clock.js";
 import { ApiError, conflict, forbidden, notFound, unprocessable } from "../common/errors.js";
 import { isUniqueViolation, PrismaService, type Tx } from "../common/prisma.service.js";
-import { effectiveStatus } from "../elections/status.js";
+import { approversOf, effectiveStatus } from "../elections/status.js";
 import { grantAllows, RbacService } from "../rbac/rbac.service.js";
 import type { DecisionResponse, FileRequestBody, MyRequestDto, MyRequestState, RequestSummary, ReviewItemDto } from "./dto.js";
 
@@ -36,19 +36,20 @@ const BLOCK: Record<string, () => ApiError> = {
 };
 
 const withDecision = {
-  action: { include: { approvals: { orderBy: { createdAt: "desc" }, take: 1, include: { approver: { select: { name: true } } } } } },
+  action: { include: { approvals: { orderBy: { createdAt: "desc" }, include: { approver: { select: { name: true } } } } } },
 } satisfies Prisma.EligibilityRequestInclude;
 const forReview = {
   ...withDecision,
   user: { select: { name: true, studentId: true, email: true } },
-  election: { select: { id: true, title: true, status: true, opensAt: true, closesAt: true } },
+  election: { select: { id: true, title: true, status: true, opensAt: true, closesAt: true, approvalRules: true } },
 } satisfies Prisma.EligibilityRequestInclude;
 type WithDecision = Prisma.EligibilityRequestGetPayload<{ include: typeof withDecision }>;
 type ForReview = Prisma.EligibilityRequestGetPayload<{ include: typeof forReview }>;
 
+// 심사자의 말은 처리가 끝난 뒤에만 신청자에게 보인다(여럿이 승인하는 동안의 중간 메모는 보이지 않는다)
 const mineOf = (r: WithDecision): MyRequestDto => ({
   id: r.id, kind: r.kind, reason: r.reason ?? "", status: r.status, createdAt: r.createdAt, decidedAt: r.decidedAt,
-  note: r.action?.approvals[0]?.note || null,
+  note: r.status === "PENDING" ? null : r.action?.approvals[0]?.note || null,
 });
 
 @Injectable()
@@ -152,13 +153,18 @@ export class RequestsService {
 
   private reviewOf(r: ForReview, viewerId: string, now: Date): ReviewItemDto {
     const mine = r.userId === viewerId;
+    const approvals = r.action?.approvals.filter((a) => a.approve) ?? [];
+    const approvedByMe = r.status === "PENDING" && approvals.some((a) => a.approverId === viewerId);
     return {
       ...mineOf(r),
       electionId: r.electionId, electionTitle: r.election.title, electionStatus: effectiveStatus(r.election, now), closesAt: r.election.closesAt,
       applicant: r.user,
       mine,
-      approvable: r.status === "PENDING" && !mine && windowOf(r.election, now) === "OPEN",
-      decidedBy: r.action?.approvals[0]?.approver.name ?? null,
+      approvable: r.status === "PENDING" && !mine && !approvedByMe && windowOf(r.election, now) === "OPEN",
+      decidedBy: r.status === "PENDING" ? null : r.action?.approvals[0]?.approver.name ?? null,
+      approvals: approvals.length,
+      requiredApprovals: r.action?.requiredApprovals ?? approversOf(r.election.approvalRules, "MANUAL_APPROVAL"),
+      approvedByMe,
     };
   }
 
@@ -193,9 +199,12 @@ export class RequestsService {
   }
 
   /**
-   * 승인 또는 반려. 한 사람의 판단으로 바로 반영한다(다자 승인은 아직 없다. 필요 승인 수 1).
+   * 승인 또는 반려.
    *
-   * 승인하면 한 트랜잭션에서: 선거인 명부에 한 줄(출처 APPROVAL, 계정 연결) → 처리 기록(PendingAction + Approval) → 신청 상태 →
+   * 승인자 수(approvalRules.MANUAL_APPROVAL, 기본 1)만큼 서로 다른 심사자가 승인해야 명부에 들어간다. 수가 차기 전에는 신청이
+   * 대기 상태로 남고 응답의 status 가 PENDING 이다. 한 사람이라도 반려하면 그 자리에서 반려된다. 신청자는 자기 신청을 처리할 수 없다.
+   *
+   * 마지막 승인 때 한 트랜잭션에서: 선거인 명부에 한 줄(출처 APPROVAL, 계정 연결) → 처리 기록(PendingAction + Approval) → 신청 상태 →
    * 투표율 스냅숏의 선거인 수 +1 → 감사 로그. 선거인 수는 어디서나 명부의 행 수로 세므로(투표율·진행 현황·집계 결과)
    * 승인된 사람은 분모에 그대로 들어간다. 확정 때 공개한 명부 해시(rosterHash)는 확정 시점의 명부를 가리키는 값이라 바꾸지 않고,
    * 그 뒤의 추가는 감사 로그와 summary 의 건수로 드러낸다.
@@ -215,9 +224,15 @@ export class RequestsService {
       return await this.prisma.$transaction(async (tx) => {
         const e = await this.lock(tx, electionId);
         const now = this.clock.now();
-        const r = await tx.eligibilityRequest.findFirst({ where: { id: requestId, electionId }, include: { user: true } });
+        const r = await tx.eligibilityRequest.findFirst({ where: { id: requestId, electionId }, include: { user: true, action: { include: { approvals: true } } } });
         if (!r) throw notFound("신청을 찾을 수 없습니다.");
         if (r.status !== "PENDING") throw conflict("REQUEST_ALREADY_DECIDED", "이미 처리된 신청입니다.");
+        const earlier = r.action?.approvals ?? [];
+        if (earlier.some((a) => a.approverId === user.id)) throw conflict("ALREADY_APPROVED", "이미 승인한 신청입니다. 다른 심사자의 승인을 기다리고 있습니다.");
+        // 승인자 수는 첫 승인 때 정해 그 신청이 끝날 때까지 쓴다(확정 뒤에는 설정이 바뀌지 않는다)
+        const required = r.action?.requiredApprovals ?? approversOf(e.approvalRules, "MANUAL_APPROVAL");
+        const approvals = earlier.filter((a) => a.approve).length + (approve ? 1 : 0);
+        const final = !approve || approvals >= required;
 
         let entryId: string | null = null;
         let electorate: number | undefined;
@@ -226,12 +241,14 @@ export class RequestsService {
           if (w === "NOT_FROZEN") throw BLOCK.ELECTION_NOT_FROZEN();
           if (w === "CLOSED") throw conflict("APPROVAL_CLOSED", "투표가 끝난 선거에는 선거인을 추가할 수 없습니다. 반려로 처리해 주세요.");
           if (!r.user.studentId) throw unprocessable("STUDENT_ID_REQUIRED", "신청자의 학번이 확인되지 않아 명부에 넣을 수 없습니다.");
-          const before = await tx.electorateEntry.count({ where: { electionId } });
           const exists = await tx.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId: r.user.studentId } }, select: { id: true } });
           if (exists) throw conflict("ALREADY_ON_ROSTER", "신청자가 이미 선거인 명부에 있습니다. 반려로 처리해 주세요.");
+        }
+        if (approve && final) {
+          const before = await tx.electorateEntry.count({ where: { electionId } });
           const entry = await tx.electorateEntry.create({
             data: {
-              electionId, studentId: r.user.studentId, name: r.user.name, email: r.user.email, category: e.categoryFilter,
+              electionId, studentId: r.user.studentId!, name: r.user.name, email: r.user.email, category: e.categoryFilter,
               source: "APPROVAL", userId: r.userId,
             },
           });
@@ -241,25 +258,40 @@ export class RequestsService {
           await tx.turnoutSnapshot.updateMany({ where: { electionId }, data: { electorate } });
         }
 
-        const done = await tx.pendingAction.create({
-          data: {
-            electionId, kind: "MANUAL_APPROVAL", payload: { op: "ELECTORATE_ADD", requestId, entryId },
-            proposerId: r.userId, requiredApprovals: 1, status: approve ? "EXECUTED" : "REJECTED", createdAt: now,
-            executedAt: approve ? now : null,
-            approvals: { create: { approverId: user.id, approve, note, createdAt: now } },
-          },
-        });
+        const state = !final ? "PENDING" : approve ? "EXECUTED" : "REJECTED";
+        const payload = { op: "ELECTORATE_ADD", requestId, entryId };
+        const done = r.action
+          ? await tx.pendingAction.update({
+              where: { id: r.action.id },
+              data: { status: state, payload, executedAt: state === "EXECUTED" ? now : null, approvals: { create: { approverId: user.id, approve, note, createdAt: now } } },
+            })
+          : await tx.pendingAction.create({
+              data: {
+                electionId, kind: "MANUAL_APPROVAL", payload, proposerId: r.userId, requiredApprovals: required, status: state, createdAt: now,
+                executedAt: state === "EXECUTED" ? now : null,
+                approvals: { create: { approverId: user.id, approve, note, createdAt: now } },
+              },
+            });
         await tx.eligibilityRequest.update({
-          where: { id: requestId }, data: { status: approve ? "APPROVED" : "REJECTED", decidedAt: now, actionId: done.id },
+          where: { id: requestId },
+          data: final ? { status: approve ? "APPROVED" : "REJECTED", decidedAt: now, actionId: done.id } : { actionId: done.id },
         });
         await this.audit.append({
           actorId: user.id, action, resourceType: "ELECTION", resourceId: electionId,
-          detail: { requestId, actionId: done.id, kind: r.kind, ...(approve ? { entryId, source: "APPROVAL", electorateBefore: electorate! - 1, electorate: electorate! } : {}) },
+          detail: {
+            requestId, actionId: done.id, kind: r.kind,
+            ...(required > 1 ? { approvals, requiredApprovals: required, status: state } : {}),
+            ...(approve && final ? { entryId, source: "APPROVAL", electorateBefore: electorate! - 1, electorate: electorate! } : {}),
+          },
         }, tx);
-        return { id: requestId, status: approve ? "APPROVED" : "REJECTED", ...(approve ? { electorate } : {}) };
+        return {
+          id: requestId, status: !final ? "PENDING" : approve ? "APPROVED" : "REJECTED",
+          ...(required > 1 ? { approvals, requiredApprovals: required } : {}),
+          ...(approve && final ? { electorate } : {}),
+        };
       });
     } catch (err) {
-      if (isUniqueViolation(err)) throw conflict("ALREADY_ON_ROSTER", "신청자가 이미 선거인 명부에 있습니다. 반려로 처리해 주세요.");
+      if (isUniqueViolation(err)) throw conflict("ALREADY_ON_ROSTER", "신청자가 이미 선거인 명부에 있거나 같은 심사자의 승인이 이미 있습니다.");
       throw err;
     }
   }
