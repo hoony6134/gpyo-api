@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import {
-  assembleTally, type BoardJson, castVote, chainNext, type ElectionJson, genesis, issuerKey, newToken, token as blindToken,
+  assembleTally, type BoardJson, castVote, chainNext, type Choice, type ElectionJson, genesis, issuerKey, newToken, token as blindToken,
   tokenMessage, trusteeDecrypt, trusteeKeygen,
 } from "gpyo-crypto";
 import { configureApp } from "../src/app.js";
@@ -66,7 +66,7 @@ export class FakeBox extends BoxClient {
   }
 
   /** 유권자의 브라우저 + 투표함: 표를 만들어 게시판에 덧붙인다 */
-  cast(id: string, token: string, signature: string, choices: number[], revision = 0) {
+  cast(id: string, token: string, signature: string, choices: Choice[], revision = 0) {
     const doc = this.boards.get(id)!;
     const v = castVote(doc.election, token, choices);
     const chainHash = chainNext(doc.entries.at(-1)?.chainHash ?? genesis(id), token, revision, v.receipt);
