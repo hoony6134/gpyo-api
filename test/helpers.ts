@@ -5,8 +5,8 @@ import type { AddressInfo } from "node:net";
 import type { INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import {
-  assembleTally, type BoardJson, castVote, chainNext, type Choice, type ElectionJson, genesis, issuerKey, newToken, token as blindToken,
-  tokenMessage, trusteeDecrypt, trusteeKeygen,
+  assembleTally, type BoardJson, boardHead, castVote, chainNext, type Choice, decryptionsRequired, dkgNewSecret, dkgStep, type ElectionJson, genesisOf, issuerKey,
+  type KeygenJson, keyMode, newToken, token as blindToken, tokenMessage, trusteeDecrypt, trusteeKeygen,
 } from "gpyo-crypto";
 import { configureApp } from "../src/app.js";
 import { AppModule } from "../src/app.module.js";
@@ -46,6 +46,8 @@ export class FakeBox extends BoxClient {
   readonly held = new Set<string>();
   readonly released: string[] = [];
   readonly sealed: string[] = [];
+  /** 앱과 같은 시계. 마감 시각이 지났는지를 진짜 투표함처럼 답한다 */
+  now: () => Date = () => new Date();
 
   async registerElection(id: string, body: BoxRegistration): Promise<void> {
     if (this.failNextRegister) {
@@ -66,9 +68,12 @@ export class FakeBox extends BoxClient {
   async getHead(id: string): Promise<BoxHead | null> {
     const b = this.boards.get(id);
     if (!b) return null;
+    const reg = this.registered.get(id)!;
+    const t = this.now().getTime();
+    const status = b.tally ? "TALLIED" : t >= Date.parse(reg.closesAt) ? "CLOSED" : t >= Date.parse(reg.opensAt) ? "OPEN" : "FROZEN";
     return {
-      status: b.tally ? "TALLIED" : "OPEN", count: b.entries.length, chainHash: b.entries.at(-1)?.chainHash ?? genesis(id),
-      decryptions: { submitted: [...(this.decrypted.get(id) ?? [])].sort((x, y) => x - y), required: b.election.trustees.length },
+      status, count: b.entries.length, chainHash: b.entries.at(-1)?.chainHash ?? genesisOf(b.election),
+      decryptions: { submitted: [...(this.decrypted.get(id) ?? [])].sort((x, y) => x - y), required: decryptionsRequired(b.election) },
     };
   }
   async getBoard(id: string): Promise<BoardJson> {
@@ -81,18 +86,30 @@ export class FakeBox extends BoxClient {
   cast(id: string, token: string, signature: string, choices: Choice[], revision = 0) {
     const doc = this.boards.get(id)!;
     const v = castVote(doc.election, token, choices);
-    const chainHash = chainNext(doc.entries.at(-1)?.chainHash ?? genesis(id), token, revision, v.receipt);
+    const chainHash = chainNext(doc.entries.at(-1)?.chainHash ?? genesisOf(doc.election), token, revision, v.receipt);
     doc.entries.push({ token, signature, revision, ballot: v.ballot, receipt: v.receipt, chainHash });
   }
   /** 위원 한 명이 부분 복호화를 냈다(아직 전원은 아니다) */
   submitDecryption(id: string, index: number) {
     this.decrypted.set(id, (this.decrypted.get(id) ?? new Set()).add(index));
   }
-  /** 개표 위원 전원이 부분 복호화를 냈다 */
-  decrypt(id: string, secrets: string[]) {
+  /**
+   * 개표 위원들이 부분 복호화를 냈다. 전원 방식은 전원이, 문턱 방식은 who 에 적은 위원(비우면 앞에서부터 t 명)이 낸다.
+   * secrets 는 위원 번호 순서다. 필요한 수에 못 미치면 진짜 투표함처럼 결과를 만들지 않는다.
+   */
+  decrypt(id: string, secrets: string[], who?: number[]) {
     const doc = this.boards.get(id)!;
-    doc.tally = assembleTally(doc, secrets.map((x, i) => trusteeDecrypt(doc, i, x)));
-    secrets.forEach((_, i) => this.submitDecryption(id, i));
+    const key = keyMode(doc.election);
+    if (key.mode === "all") {
+      doc.tally = assembleTally(doc, secrets.map((x, i) => trusteeDecrypt(doc, i, x)));
+      secrets.forEach((_, i) => this.submitDecryption(id, i));
+      return;
+    }
+    const idx = [...(who ?? Array.from({ length: key.t }, (_, i) => i))].sort((a, b) => a - b);
+    const expected = boardHead(doc);
+    idx.forEach((i) => this.submitDecryption(id, i));
+    if (idx.length < key.t) return;
+    doc.tally = assembleTally(doc, idx.map((i) => trusteeDecrypt(doc, i, secrets[i], expected)), idx);
   }
 }
 
@@ -131,6 +148,7 @@ export async function startApp(opts: { env?: Record<string, string>; reset?: boo
   const config = loadConfig(testEnv(opts.env));
   const clock = new FakeClock();
   const box = new FakeBox();
+  box.now = () => clock.now();
   const mod = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(AppConfig).useValue(config)
     .overrideProvider(Clock).useValue(clock)
@@ -216,6 +234,8 @@ export type ElectionOpts = {
   name?: string;
   ballotType?: "SECRET" | "OPEN";
   approvalRules?: Record<string, unknown>;
+  /** 문턱 방식: 개표에 필요한 위원 수 t */
+  threshold?: number;
 };
 
 let seq = 0;
@@ -247,6 +267,7 @@ export async function setupDraft(ctx: Ctx, org: Org, o: ElectionOpts = {}): Prom
       turnoutRefreshMin: o.turnoutRefreshMin ?? 10,
       ballotType: o.ballotType ?? "SECRET",
       ...(o.approvalRules ? { approvalRules: o.approvalRules } : {}),
+      ...(o.threshold ? { keyMode: "THRESHOLD", keyThreshold: o.threshold } : {}),
     },
   });
   if (el.status !== 201) throw new Error(`election: ${JSON.stringify(el.body)}`);
@@ -265,6 +286,44 @@ export async function freeze(ctx: Ctx, org: Org, d: Draft): Promise<ElectionJson
     const r = await ctx.call("POST", `/elections/${d.electionId}/trustees/me/key`, { token: tr.token, body: k.pub });
     if (r.status !== 200) throw new Error(`key ${i}: ${JSON.stringify(r.body)}`);
   }
+  const r = await ctx.call("POST", `/elections/${d.electionId}/freeze`, { token: org.orgAdmin.token });
+  if (r.status !== 200) throw new Error(`freeze: ${JSON.stringify(r.body)}`);
+  return ctx.box.registered.get(d.electionId)!.election;
+}
+
+/** 위원의 기기가 하는 일 한 번: 기록을 받아 dkgStep 을 돌리고, 올릴 것이 있으면 올린다. 돌려주는 값은 dkgStep 의 action 이다. */
+export async function keygenTurn(ctx: Ctx, d: Draft, i: number): Promise<string> {
+  const tr = d.trustees[i];
+  tr.x ??= dkgNewSecret();
+  const E = `/elections/${d.electionId}/keygen`;
+  const view = await ctx.call("GET", E, { token: tr.token });
+  if (view.status !== 200) throw new Error(`keygen get ${i}: ${JSON.stringify(view.body)}`);
+  const kg = view.body.keygen as KeygenJson;
+  const step = dkgStep(d.electionId, kg, i, tr.x);
+  const post = (kind: string, record: unknown) => ctx.call("POST", E, { token: tr.token, body: { ceremony: kg.ceremony, kind, record } });
+  if (step.action === "key" || step.action === "deal" || step.action === "confirm") {
+    const r = await post(step.action, step.record);
+    if (r.status !== 200) throw new Error(`keygen ${step.action} ${i}: ${JSON.stringify(r.body)}`);
+  } else if (step.action === "complaints") {
+    for (const c of step.records) {
+      const r = await post("complaint", c);
+      if (r.status !== 200) throw new Error(`keygen complaint ${i}: ${JSON.stringify(r.body)}`);
+    }
+  }
+  return step.action;
+}
+
+/** 위원 전원이 키 절차의 세 단계를 차례로 마친다. 끝난 기록을 돌려준다. */
+export async function runKeygen(ctx: Ctx, d: Draft): Promise<KeygenJson> {
+  for (let round = 0; round < 3; round++) for (let i = 0; i < d.trustees.length; i++) await keygenTurn(ctx, d, i);
+  const view = await ctx.call("GET", `/elections/${d.electionId}/keygen`, { token: d.trustees[0].token });
+  if (view.body.stage !== "complete") throw new Error(`keygen: ${JSON.stringify({ stage: view.body.stage, waiting: view.body.waiting })}`);
+  return view.body.keygen;
+}
+
+/** 문턱 방식: 위원들이 키 절차를 마치고, 관리자가 확정한다 */
+export async function freezeThreshold(ctx: Ctx, org: Org, d: Draft): Promise<ElectionJson> {
+  await runKeygen(ctx, d);
   const r = await ctx.call("POST", `/elections/${d.electionId}/freeze`, { token: org.orgAdmin.token });
   if (r.status !== 200) throw new Error(`freeze: ${JSON.stringify(r.body)}`);
   return ctx.box.registered.get(d.electionId)!.election;

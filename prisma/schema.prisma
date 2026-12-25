@@ -205,6 +205,12 @@ enum BallotType {
   OPEN // 기명투표. OpenBallot 에 저장
 }
 
+/// 개표 위원 키의 방식 (비밀투표만)
+enum KeyMode {
+  ALL // 전원 방식(n-of-n): 위원마다 따로 만든 키. 전원이 있어야 개표한다
+  THRESHOLD // 문턱 방식(t-of-n, 실험 기능): 키 생성 절차를 함께 치르고, 아무 t 명이 모이면 개표한다
+}
+
 /// 투표율 페이지를 누가 볼 수 있는가
 enum TurnoutVisibility {
   NONE // 만들지 않음
@@ -255,6 +261,20 @@ model Election {
   encryptionPublicKey String? // h = ∏ hᵢ (16진)
   /// 확정할 때 만들어 투표함에 등록한 ElectionJson (gpyo-crypto). 개표 때 게시판의 것과 같은지 대조한다.
   electionJson        Json?
+
+  /// 키 방식. 초안에서만 바꿀 수 있다. 기명투표에서는 쓰지 않는다
+  keyMode          KeyMode   @default(ALL)
+  /// 문턱 방식에서 개표에 필요한 위원 수 t (2 이상, 위원 수 이하)
+  keyThreshold     Int?
+  /// 문턱 방식의 키 생성 절차 기록 (gpyo-crypto 의 KeygenJson, PROTOCOL.md 9절). 위원이 올린 기록을 dkgAccept 로 확인해 채운다.
+  /// 위원 명단이나 t 가 바뀌면 새 이름으로 다시 시작하고 앞의 기록은 버린다. 확정할 때 끝난 기록이 electionJson.keygen 이 된다.
+  keygen           Json?
+  keygenStartedAt  DateTime?
+  /// 마감 공고: 투표가 끝난 뒤 투표함에서 읽은 게시판의 기록 수와 마지막 체인 해시. 위원이 복호화 전에 받은 게시판과 견준다.
+  /// 마감한 선거를 연장하면 지우고, 다시 끝난 뒤에 새로 적는다
+  closingEntries    Int?
+  closingHead       String?
+  closingRecordedAt DateTime?
   createdById         String?
 
   /// 개표 기준을 확인하고 투표함에 복호화 제출을 연 시각 (개표 기준이 있는 비밀투표만)
@@ -366,7 +386,7 @@ model Trustee {
   userId           String
   user             User      @relation(fields: [userId], references: [id])
   index            Int // 위원 번호 (0부터). 키 증명의 문맥과 ElectionJson.trustees 의 순서
-  publicKey        String? // hᵢ = g^xᵢ. 위원의 기기에서 만들어 공개키만 올린다
+  publicKey        String? // hᵢ = g^xᵢ. 위원의 기기에서 만들어 공개키만 올린다. 문턱 방식에서는 위원이 간직한 비밀의 식별값(보관분을 찾는 데만 쓴다)
   keyProof         Json? // 비밀키를 안다는 증명 (c, z)
   keySubmittedAt   DateTime? // 전원이 제출해야 선거를 확정할 수 있다
   decryptedAt      DateTime? // 합계의 부분 복호화 제출

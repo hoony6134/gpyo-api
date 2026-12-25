@@ -3,11 +3,12 @@ import { ApiBearerAuth, ApiOkResponse, ApiTags } from "@nestjs/swagger";
 import type { Response } from "express";
 import { CurrentUser, Public, RequirePerm, type RequestUser } from "../auth/decorators.js";
 import {
-  CreateElectionRequest, ElectionAdminView, ElectionDeleteResponse, ElectionDetail, ElectionListItem, IdResponse, MyOpenBallot, OpenBallotBody, OpenBallotList,
+  ClosingResponse, CreateElectionRequest, ElectionAdminView, ElectionDeleteResponse, ElectionDetail, ElectionListItem, IdResponse, MyOpenBallot, OpenBallotBody, OpenBallotList,
   PatchElectionRequest, ReleaseResponse, ResultResponse, TallyResponse, TieBreakRequest, TokenRequest, TokenResponse, TrusteeKeyRequest, TrusteesRequest,
-  TrusteesResponse, TurnoutResponse,
+  TrusteesResponse, TurnoutResponse, KeygenPostRequest, KeygenView,
 } from "./dto.js";
 import { ElectionsService } from "./elections.service.js";
+import { KeygenService } from "./keygen.service.js";
 import { TallyService } from "./tally.service.js";
 import { VotingService } from "./voting.service.js";
 
@@ -64,6 +65,17 @@ export class VoterController {
     return this.voting.turnout(user, id);
   }
 
+  /**
+   * 마감 공고: 투표가 끝난 게시판의 기록 수와 마지막 체인 해시. 로그인 없이 볼 수 있다.
+   * 개표 위원은 복호화하기 전에 화면에 보이는 값이 이 공고, 그리고 다른 위원이 본 값과 같은지 견준다.
+   */
+  @Public()
+  @Get("elections/:id/closing")
+  @ApiOkResponse({ type: ClosingResponse })
+  closing(@Param("id") id: string): Promise<ClosingResponse> {
+    return this.elections.closing(id);
+  }
+
   /** 공표된 결과, 또는 미개표 종결·취소·무효 처리의 공고. 로그인 없이 볼 수 있다. */
   @Public()
   @Get("elections/:id/result")
@@ -77,7 +89,7 @@ export class VoterController {
 @ApiBearerAuth()
 @Controller()
 export class ElectionAdminController {
-  constructor(private readonly elections: ElectionsService, private readonly tallies: TallyService) {}
+  constructor(private readonly elections: ElectionsService, private readonly tallies: TallyService, private readonly keygen: KeygenService) {}
 
   @Post("orgs/:org/elections")
   @RequirePerm("election.create", "ORGANIZATION", "org")
@@ -121,6 +133,33 @@ export class ElectionAdminController {
   @ApiOkResponse({ type: IdResponse })
   trusteeKey(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: TrusteeKeyRequest): Promise<IdResponse> {
     return this.elections.submitTrusteeKey(user, id, body);
+  }
+
+  /** 문턱 방식의 키 절차: 지금까지의 기록과 진행 상태. 이 선거의 개표 위원과 선거를 관리하는 사람이 본다. */
+  @Get("elections/:id/keygen")
+  @ApiOkResponse({ type: KeygenView })
+  keygenGet(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<KeygenView> {
+    return this.keygen.get(user, id);
+  }
+
+  /**
+   * 개표 위원 본인이 키 절차의 기록 하나를 올린다(통신 키, 분배, 확인, 불만). 초안에서만.
+   * 자리는 한 번만 쓸 수 있다: 같은 기록을 다시 올리면 그대로 받고, 다른 기록이면 409 KEYGEN_SLOT_TAKEN. 틀린 기록은 400 KEYGEN_REJECTED.
+   */
+  @Post("elections/:id/keygen")
+  @HttpCode(200)
+  @ApiOkResponse({ type: KeygenView })
+  keygenPost(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: KeygenPostRequest): Promise<KeygenView> {
+    return this.keygen.post(user, id, body);
+  }
+
+  /** 키 절차를 새 이름으로 처음부터 다시 시작한다. 앞선 기록은 버린다. 불만이 올라와 무효가 됐거나 위원이 끝까지 오지 않을 때 쓴다. 초안에서만. */
+  @Post("elections/:id/keygen/restart")
+  @HttpCode(200)
+  @RequirePerm("election.edit", "ELECTION", "id")
+  @ApiOkResponse({ type: KeygenView })
+  keygenRestart(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<KeygenView> {
+    return this.keygen.restartByAdmin(user, id);
   }
 
   @Post("elections/:id/freeze")

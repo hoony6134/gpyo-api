@@ -3,7 +3,7 @@
 // 다른 점은 중간에 멈췄다가 이어서 할 수 있다는 것뿐이다: 어디까지 확인했는지와 그때까지 합친 암호문을 돌려준다.
 // 표가 많으면 한 번의 요청(서버리스 함수의 실행 시간 상한) 안에 모든 표의 증명을 확인할 수 없기 때문이다.
 import {
-  chainNext, checkBallot, checkToken, contestShape, electionKey, genesis, parseBallot, receiptOf, ristretto, scheme, tallyFromAggregate,
+  chainNext, checkBallot, checkToken, contestShape, electionKey, genesisOf, parseBallot, receiptOf, ristretto, scheme, tallyFromAggregate,
   type BoardJson, type Ct, type EntryJson, type RistrettoPoint,
 } from "gpyo-crypto";
 import { sha256Hex } from "../common/canonical.js";
@@ -60,7 +60,7 @@ export function resumeBoardCheck(board: BoardJson, saved: CheckState | null, exp
   const revs = new Map<string, number>(), at = new Map<string, number>();
 
   // 이미 검증한 앞부분: 그대로인지만 해시로 확인하고, revision 과 체인의 현재 값을 다시 만든다.
-  let i = 0, prev = genesis(e.id), digest = digestStart(e.id), agg = emptyAgg(board);
+  let i = 0, prev = genesisOf(e), digest = digestStart(e.id), agg = emptyAgg(board);
   if (saved && Number.isInteger(saved.verified) && saved.verified > 0 && saved.verified <= total) {
     try {
       let d = digest;
@@ -101,7 +101,8 @@ export function resumeBoardCheck(board: BoardJson, saved: CheckState | null, exp
   }
   if (!board.tally) throw new Error("아직 개표되지 않았습니다");
   const counted = revs.size;
-  const counts = tallyFromAggregate(e, agg, board.tally.decryptions, counted);
+  // 문턱 방식의 결과에는 조각을 낸 위원 번호(tally.trustees)가 있다. 전원 방식에는 없어야 하고, 있으면 여기서 거부된다.
+  const counts = tallyFromAggregate(e, agg, board.tally.decryptions, counted, board.tally.trustees);
   if (JSON.stringify(counts) !== JSON.stringify(board.tally.counts)) throw new Error("발표된 결과와 다시 계산한 결과가 다릅니다");
   return { done: true, counts, counted, total };
 }

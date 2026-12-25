@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
-import { BallotType, TurnoutVisibility } from "@prisma/client";
+import { BallotType, KeyMode, TurnoutVisibility } from "@prisma/client";
 import { Type } from "class-transformer";
 import {
   ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsISO8601, IsNotEmpty, IsObject, IsOptional, IsString,
@@ -116,6 +116,17 @@ export class CreateElectionRequest {
   ballotType!: BallotType;
 
   @ApiPropertyOptional({
+    enum: KeyMode,
+    description: "개표 위원 키의 방식(비밀투표만). ALL(기본): 위원 전원이 있어야 개표한다. THRESHOLD(실험 기능): 위원 가운데 keyThreshold 명이 모이면 개표한다. 기명투표에 THRESHOLD 를 보내면 400 KEY_MODE_NOT_APPLICABLE",
+  })
+  @IsOptional() @IsEnum(KeyMode)
+  keyMode?: KeyMode;
+
+  @ApiPropertyOptional({ description: "THRESHOLD 에서 개표에 필요한 위원 수 t. 2 이상이어야 한다(1 이면 400 INVALID_THRESHOLD). 위원 수를 넘으면 키 절차를 시작하지 못하고 확정할 수 없다" })
+  @IsOptional() @IsInt() @Min(1) @Max(32)
+  keyThreshold?: number;
+
+  @ApiPropertyOptional({
     type: Object,
     description: "행위별 승인자 수(1 = 단독 처리, 최대 5). 키: MANUAL_APPROVAL, ROSTER_CHANGE_AFTER_FREEZE, EXTEND, EARLY_CLOSE, CANCEL, CLOSE_UNOPENED, INVALIDATE, EXPORT_VOTER_LIST. countProposer: 발의자를 승인자 수에 넣을지(기본 false)",
   })
@@ -156,6 +167,14 @@ export class PatchElectionRequest {
   @ApiPropertyOptional({ enum: BallotType }) @IsOptional() @IsEnum(BallotType)
   ballotType?: BallotType;
 
+  @ApiPropertyOptional({ enum: KeyMode, description: "키 방식. 방식이나 keyThreshold 가 바뀌면 위원이 낸 키와 진행하던 키 절차를 버리고 새로 시작한다" })
+  @IsOptional() @IsEnum(KeyMode)
+  keyMode?: KeyMode;
+
+  @ApiPropertyOptional({ description: "THRESHOLD 에서 개표에 필요한 위원 수 t (2 이상)" })
+  @IsOptional() @IsInt() @Min(1) @Max(32)
+  keyThreshold?: number;
+
   @ApiPropertyOptional({ type: Object, description: "주면 다자 승인 설정 전체를 바꾼다" }) @IsOptional() @IsObject()
   approvalRules?: Record<string, unknown>;
 }
@@ -179,6 +198,26 @@ export class TrusteeKeyRequest {
 
   @ApiProperty({ type: ProofInput }) @ValidateNested() @Type(() => ProofInput)
   pok!: ProofInput;
+}
+
+const KEYGEN_KINDS = ["key", "deal", "confirm", "complaint"] as const;
+
+export class KeygenPostRequest {
+  @ApiProperty({ description: "기록을 만들 때 본 키 절차의 이름. 그사이 절차가 다시 시작됐으면 409 KEYGEN_RESTARTED" })
+  @IsString() @Matches(/^[A-Za-z0-9._-]{1,64}$/)
+  ceremony!: string;
+
+  @ApiProperty({ enum: KEYGEN_KINDS, description: "key: 통신 키, deal: 분배, confirm: 확인, complaint: 불만" })
+  @IsIn(KEYGEN_KINDS)
+  kind!: (typeof KEYGEN_KINDS)[number];
+
+  @ApiProperty({ type: Object, description: "gpyo-crypto 의 dkgStep 이 만든 기록 그대로 (PROTOCOL.md 9.3절). 서버는 dkgAccept 로 확인한다" })
+  @IsObject()
+  record!: Record<string, unknown>;
+
+  @ApiPropertyOptional({ description: "kind 가 key 일 때: 위원이 간직한 비밀의 식별값(16진 64자). 보관소에 맡긴 것 가운데 이 절차에 쓴 비밀을 가리킨다" })
+  @IsOptional() @Matches(SCALAR)
+  keyId?: string;
 }
 
 export class TokenRequest {
@@ -214,7 +253,71 @@ export class ElectionListItem {
 
 export class MyTrusteeDto {
   @ApiProperty({ description: "위원 번호. trusteeKeygen(선거 id, index) 에 쓴다" }) index!: number;
-  @ApiProperty() keySubmitted!: boolean;
+  @ApiProperty({ description: "전원 방식: 공개키를 냈는지. 문턱 방식: 키 절차의 첫 기록(통신 키)을 올렸는지" }) keySubmitted!: boolean;
+  @ApiPropertyOptional({ description: "문턱 방식에서만: 내가 통신 키를 올릴 때 알려 준 비밀의 식별값. 보관소에서 이 값의 보관분을 찾는다" }) escrowKeyId?: string;
+}
+
+export class KeyModeDto {
+  @ApiProperty({ enum: KeyMode, description: "ALL: 위원 전원이 모여야 개표한다. THRESHOLD: 위원 가운데 threshold 명이 모이면 개표한다(실험 기능)" }) mode!: KeyMode;
+  @ApiProperty({ type: Number, nullable: true, description: "THRESHOLD 에서 개표에 필요한 위원 수. ALL 이면 null" }) threshold!: number | null;
+  @ApiProperty({ description: "개표 위원 수" }) trustees!: number;
+}
+
+export class ClosingDto {
+  @ApiProperty({ description: "마감한 게시판의 기록 수 (재투표를 포함한, 받은 표의 줄 수)" }) entries!: number;
+  @ApiProperty({ description: "마감한 게시판의 마지막 체인 해시 (기록이 없으면 체인의 시작값)" }) head!: string;
+  @ApiProperty({ format: "date-time", description: "투표함에서 이 값을 읽어 적은 시각" }) recordedAt!: Date;
+}
+
+export class ClosingResponse {
+  @ApiProperty() id!: string;
+  @ApiProperty() status!: string;
+  @ApiProperty({ type: KeyModeDto, nullable: true, description: "개표 위원 키의 방식과 위원 수. 기명투표면 null" }) keyMode!: KeyModeDto | null;
+  @ApiProperty({ type: String, nullable: true, description: "선거 공개키 (16진)" }) publicKey!: string | null;
+  @ApiProperty({ type: ClosingDto, nullable: true, description: "마감 공고. 투표가 끝나기 전이거나 투표함에서 아직 읽지 못했으면 null" }) closing!: ClosingDto | null;
+}
+
+export class KeygenVerdictDto {
+  @ApiProperty({ description: "불만을 낸 위원 번호" }) by!: number;
+  @ApiProperty({ description: "불만의 상대 위원 번호" }) against!: number;
+  @ApiProperty({ description: "공개된 값으로 누구나 확인한 판정: 틀린 몫을 보냈으면 against, 거짓 불만이면 by" }) atFault!: number;
+}
+
+const KEYGEN_STAGES = ["keys", "deals", "confirms", "complete", "aborted"] as const;
+
+export class KeygenSubmittedDto {
+  @ApiProperty({ type: [Boolean], description: "위원 번호 순서로, 통신 키를 올렸는지" }) keys!: boolean[];
+  @ApiProperty({ type: [Boolean] }) deals!: boolean[];
+  @ApiProperty({ type: [Boolean] }) confirms!: boolean[];
+}
+
+export class KeygenSummaryDto {
+  @ApiProperty({ description: "키 절차의 이름. 다시 시작할 때마다 바뀐다" }) ceremony!: string;
+  @ApiProperty({ enum: KEYGEN_STAGES, description: "keys: 통신 키를 모으는 중, deals: 분배를 모으는 중, confirms: 확인을 모으는 중, complete: 끝남, aborted: 불만 제기로 무효" }) stage!: string;
+  @ApiProperty({ type: [Number], description: "지금 단계에서 아직 올리지 않은 위원 번호" }) waiting!: number[];
+  @ApiProperty({ type: [KeygenVerdictDto], description: "올라온 불만과 그 판정. 하나라도 있으면 이 절차는 무효다" }) verdicts!: KeygenVerdictDto[];
+  @ApiProperty({ type: KeygenSubmittedDto }) submitted!: KeygenSubmittedDto;
+  @ApiProperty({ type: String, format: "date-time", nullable: true }) startedAt!: Date | null;
+}
+
+export class KeygenTrusteeDto {
+  @ApiProperty() index!: number;
+  @ApiProperty() name!: string;
+}
+
+export class KeygenView {
+  @ApiProperty() id!: string;
+  @ApiProperty() status!: string;
+  @ApiProperty({ enum: KeyMode }) mode!: KeyMode;
+  @ApiProperty({ type: Number, nullable: true, description: "개표에 필요한 위원 수 t" }) threshold!: number | null;
+  @ApiProperty({ type: Number, nullable: true, description: "내 위원 번호. 위원이 아니면 null" }) me!: number | null;
+  @ApiProperty({ type: [KeygenTrusteeDto], description: "위원 번호와 이름" }) trustees!: KeygenTrusteeDto[];
+  @ApiProperty({ type: Object, nullable: true, description: "지금까지의 기록 (gpyo-crypto 의 KeygenJson). 아직 오지 않은 자리는 null. 절차를 시작할 수 없는 설정이면 전체가 null" }) keygen!: unknown;
+  @ApiProperty({ type: String, nullable: true, enum: KEYGEN_STAGES }) stage!: string | null;
+  @ApiProperty({ type: [Number] }) waiting!: number[];
+  @ApiProperty({ type: [KeygenVerdictDto] }) verdicts!: KeygenVerdictDto[];
+  @ApiProperty({ type: String, nullable: true, description: "절차가 끝났을 때의 선거 공개키 (16진). 위원들이 서로 견주는 값" }) publicKey!: string | null;
+  @ApiProperty({ type: String, format: "date-time", nullable: true }) startedAt!: Date | null;
 }
 
 export class MeInElection {
@@ -275,6 +378,9 @@ export class ElectionDetail {
   @ApiProperty({ type: [ExtensionDto], description: "연장 이력. 연장한 적이 없으면 빈 배열" }) extensions!: ExtensionDto[];
   @ApiProperty({ type: String, format: "date-time", nullable: true, description: "취소·미개표 종결·무효 처리한 시각" }) endedAt!: Date | null;
   @ApiProperty({ type: String, nullable: true, description: "그 사유" }) endedReason!: string | null;
+  @ApiProperty({ type: KeyModeDto, nullable: true, description: "개표 위원 키의 방식과 위원 수. 기명투표면 null" }) keyMode!: KeyModeDto | null;
+  @ApiProperty({ type: String, nullable: true, description: "선거 공개키 (16진). 전원 방식은 확정한 뒤, 문턱 방식은 키 절차가 끝난 뒤에 정해진다" }) publicKey!: string | null;
+  @ApiProperty({ type: ClosingDto, nullable: true, description: "마감 공고. 투표가 끝난 뒤 투표함에서 읽어 적은 게시판의 기록 수와 마지막 체인 해시" }) closing!: ClosingDto | null;
   @ApiProperty({ type: MeInElection }) me!: MeInElection;
 }
 
@@ -309,7 +415,7 @@ export class TrusteeStatusDto {
   @ApiProperty() index!: number;
   @ApiProperty() userId!: string;
   @ApiProperty() name!: string;
-  @ApiProperty() keySubmitted!: boolean;
+  @ApiProperty({ description: "전원 방식: 공개키를 냈는지. 문턱 방식: 키 절차의 세 단계를 모두 마쳤는지" }) keySubmitted!: boolean;
   @ApiProperty({ description: "투표함에 부분 복호화를 냈는지. 투표함에서 읽지 못하면 false" }) decryptionSubmitted!: boolean;
 }
 
@@ -344,6 +450,11 @@ export class ElectionAdminView {
   @ApiProperty({ type: Number, nullable: true, description: "확정 뒤 제외한 선거인 수" }) excluded!: number | null;
   @ApiProperty({ type: Number, nullable: true, description: "개표 기준(%). 없으면 null" }) quorumPct!: number | null;
   @ApiProperty({ type: Boolean, nullable: true, description: "지금 투표율이 개표 기준을 넘었는지. 기준이 없거나 확정 전이면 null" }) quorumMet!: boolean | null;
+  @ApiProperty({ type: KeyModeDto, nullable: true, description: "개표 위원 키의 방식. 기명투표면 null" }) keyMode!: KeyModeDto | null;
+  @ApiProperty({ type: String, nullable: true, description: "선거 공개키 (16진)" }) publicKey!: string | null;
+  @ApiProperty({ type: KeygenSummaryDto, nullable: true, description: "문턱 방식의 키 절차 진행 상태. 전원 방식이거나 아직 시작할 수 없는 설정(위원이 필요한 수보다 적음)이면 null" }) keygen!: KeygenSummaryDto | null;
+  @ApiProperty({ type: Number, nullable: true, description: "개표에 필요한 부분 복호화 수. 전원 방식은 위원 수, 문턱 방식은 threshold. 기명투표면 null" }) decryptionsRequired!: number | null;
+  @ApiProperty({ type: ClosingDto, nullable: true, description: "마감 공고" }) closing!: ClosingDto | null;
 }
 
 export class ResultResponse {

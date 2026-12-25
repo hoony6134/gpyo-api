@@ -10,7 +10,7 @@ export type BoxHead = {
   status: string;
   count: number;
   chainHash: string;
-  /** 부분 복호화를 낸 위원 번호와 필요한 수 */
+  /** 부분 복호화를 낸 위원 번호와 개표에 필요한 수 (전원 방식은 위원 수, 문턱 방식은 t) */
   decryptions: { submitted: number[]; required: number };
 };
 
