@@ -499,7 +499,10 @@ describe("투표함 호출 서명 (HttpBoxClient)", () => {
       req.on("end", () => {
         seen.push({ method: req.method!, url: req.url!, sig: String(req.headers["x-gpyo-signature"] ?? ""), raw: Buffer.concat(chunks) });
         res.setHeader("content-type", "application/json");
-        if (req.url!.endsWith("/board")) res.end(JSON.stringify({ format: "gpyo-board/v1" }));
+        // 게시판은 쪽으로 나눠 준다: 기록 두 줄, 이어서 한 줄
+        if (req.url!.includes("/elections/gap/board")) res.end(JSON.stringify({ format: "gpyo-board/v1", election: { id: "gap" }, entries: [{ token: "a" }], tally: null, page: { from: 0, next: 5, count: 9, chainHash: "ab" } }));
+        else if (req.url!.endsWith("/board?from=0")) res.end(JSON.stringify({ format: "gpyo-board/v1", election: { id: "e1" }, entries: [{ token: "a" }, { token: "b" }], tally: null, page: { from: 0, next: 2, count: 3, chainHash: "ab" } }));
+        else if (req.url!.endsWith("/board?from=2")) res.end(JSON.stringify({ format: "gpyo-board/v1", election: { id: "e1" }, entries: [{ token: "c" }], tally: { counts: [[3]] }, page: { from: 2, next: null, count: 3, chainHash: "ab" } }));
         else if (req.method === "GET") res.end(JSON.stringify({ status: "OPEN", head: { count: 3, chainHash: "ab" }, decryptions: { submitted: [1], required: 2 } }));
         else res.end("{}");
       });
@@ -511,7 +514,10 @@ describe("투표함 호출 서명 (HttpBoxClient)", () => {
       const election = { id: "e1", title: "한글 제목", contests: [], issuerKey: { n: "1", e: "3" }, trustees: [], allowRevote: false };
       await client.registerElection("e1", { election, opensAt: "2027-01-01T00:00:00.000Z", closesAt: "2027-01-02T00:00:00.000Z" });
       assert.deepEqual(await client.getHead("e1"), { status: "OPEN", count: 3, chainHash: "ab", decryptions: { submitted: [1], required: 2 } });
-      await client.getBoard("e1");
+      const board = await client.getBoard("e1");
+      assert.deepEqual(board.entries.map((en) => en.token), ["a", "b", "c"], "쪽을 이어 붙인다");
+      assert.deepEqual(board.tally, { counts: [[3]] }, "개표 결과는 마지막 쪽의 것");
+      await assert.rejects(client.getBoard("gap"), /투표함/, "다음 쪽의 시작이 받은 기록 수와 맞지 않으면 받지 않는다");
 
       const put = seen[0];
       assert.equal(put.method, "PUT");
@@ -523,7 +529,10 @@ describe("투표함 호출 서명 (HttpBoxClient)", () => {
       assert.ok(!ed25519.verify(Buffer.from(put.sig, "hex"), Buffer.concat([message, Buffer.from(" ")]), pub));
       assert.equal(JSON.parse(put.raw.toString("utf8")).election.title, "한글 제목");
       // 공개 경로를 읽을 때는 서명을 붙이지 않는다
-      assert.deepEqual(seen.slice(1).map((s) => [s.method, s.url, s.sig]), [["GET", "/v1/elections/e1", ""], ["GET", "/v1/elections/e1/board", ""]]);
+      assert.deepEqual(seen.slice(1).map((s) => [s.method, s.url, s.sig]), [
+        ["GET", "/v1/elections/e1", ""], ["GET", "/v1/elections/e1/board?from=0", ""], ["GET", "/v1/elections/e1/board?from=2", ""],
+        ["GET", "/v1/elections/gap/board?from=0", ""],
+      ]);
     } finally {
       server.close();
     }

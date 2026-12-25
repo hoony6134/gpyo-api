@@ -19,7 +19,7 @@ export abstract class BoxClient {
   abstract registerElection(id: string, body: BoxRegistration): Promise<void>;
   /** GET /v1/elections/:id — 표 수, 체인 머리, 복호화를 낸 위원. 투표함에 선거가 없으면 null */
   abstract getHead(id: string): Promise<BoxHead | null>;
-  /** GET /v1/elections/:id/board */
+  /** GET /v1/elections/:id/board?from= — 쪽으로 나눠 받아 이어 붙인 게시판 전체 */
   abstract getBoard(id: string): Promise<BoardJson>;
 }
 
@@ -84,9 +84,26 @@ export class HttpBoxClient extends BoxClient {
     };
   }
 
+  /**
+   * 게시판을 쪽으로 나눠 받아 이어 붙인다. 표가 많으면 전체가 한 응답(서버리스 함수의 4.5 MB 상한)에 들어가지 않는다.
+   * 이어 붙인 결과가 맞는지는 개표할 때 체인으로 확인한다.
+   */
   async getBoard(id: string): Promise<BoardJson> {
-    const res = await this.call("GET", `/v1/elections/${encodeURIComponent(id)}/board`);
-    if (!res.ok) throw unavailable();
-    return (await res.json()) as BoardJson;
+    const entries: BoardJson["entries"] = [];
+    let from: number | null = 0, last: BoardJson | null = null;
+    for (let pages = 0; from !== null; pages++) {
+      if (pages > 10_000) throw unavailable();
+      const res: Response = await this.call("GET", `/v1/elections/${encodeURIComponent(id)}/board?from=${from}`);
+      if (!res.ok) throw unavailable();
+      const j = (await res.json()) as BoardJson & { page?: { next?: unknown } };
+      if (!Array.isArray(j?.entries)) throw unavailable();
+      const next: unknown = j.page?.next ?? null;
+      // 다음 쪽은 지금 받은 기록 바로 뒤에서 시작해야 한다. 아니면 쪽이 겹치거나 빠진 것이다.
+      if (next !== null && (j.entries.length === 0 || next !== from + j.entries.length)) throw unavailable();
+      entries.push(...j.entries);
+      last = j;
+      from = next as number | null;
+    }
+    return { format: last!.format, election: last!.election, entries, tally: last!.tally ?? null };
   }
 }

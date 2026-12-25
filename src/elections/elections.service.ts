@@ -16,6 +16,7 @@ import type {
 } from "./dto.js";
 import { sealIssuerSecret } from "./issuer-key.js";
 import { checkOptionDetail, materialsOf } from "./materials.js";
+import { checkBallotSize, contestJson, orderedContest, rankedSettings } from "./ranked.js";
 import { effectiveStatus, type Rules } from "./status.js";
 
 /** 선거인이 이보다 적으면 실시간 투표율을 고를 수 없고, 투표율 페이지에서 인원수를 감춘다 (DESIGN 8.7). */
@@ -29,7 +30,7 @@ export function orderedElectionJson(j: ElectionJson): ElectionJson {
   return {
     id: j.id,
     title: j.title,
-    contests: j.contests.map((c) => ({ title: c.title, options: [...c.options] })),
+    contests: j.contests.map(orderedContest),
     issuerKey: { n: j.issuerKey.n, e: j.issuerKey.e },
     trustees: j.trustees.map((t) => ({ h: t.h, pok: { c: t.pok.c, z: t.pok.z } })),
     allowRevote: j.allowRevote,
@@ -74,16 +75,19 @@ export class ElectionsService {
   }
 
   private contestRows(contests: ContestInput[]) {
-    return contests.map((c, order) => {
+    const rows = contests.map((c, order) => {
       const options = c.options ?? (c.type === "YES_NO" ? [{ label: "찬성" }, { label: "반대" }] : []);
       if (options.length < 2) throw badRequest("문항마다 선택지가 둘 이상 있어야 합니다.", "INVALID_CONTEST");
       const numbers = options.map((o) => o.number).filter((n) => n !== undefined);
       if (new Set(numbers).size !== numbers.length) throw badRequest("한 문항 안에서 기호가 겹칩니다.", "INVALID_CONTEST");
+      if (c.type !== "RANKED" && c.ranked !== undefined) throw badRequest("순위 설정은 순위 선택 문항에만 둘 수 있습니다.", "INVALID_CONTEST");
+      const ranked = c.type === "RANKED" ? rankedSettings(c.ranked, options.map((o) => o.label)) : undefined;
       return {
         title: c.title,
         type: c.type,
         order,
         winRule: (c.winRule ?? undefined) as Prisma.InputJsonObject | undefined,
+        ranked: ranked as Prisma.InputJsonObject | undefined,
         options: {
           create: options.map((o, i) => ({
             order: i, number: o.number ?? null, label: o.label,
@@ -92,6 +96,8 @@ export class ElectionsService {
         },
       };
     });
+    checkBallotSize(rows.map((r) => contestJson({ title: r.title, type: r.type, ranked: r.ranked, options: r.options.create })));
+    return rows;
   }
 
   /** 명단 버전이 이 조직의 것이고, 사용자가 그 명단을 선거 대상으로 지정할 권한(group.use)이 있는지 */
@@ -238,11 +244,12 @@ export class ElectionsService {
       const election: ElectionJson = {
         id,
         title: e.title,
-        contests: contests.map((c) => ({ title: c.title, options: c.options.map((o) => o.label) })),
+        contests: contests.map(contestJson),
         issuerKey: { n: sk.n.toString(16), e: sk.e.toString(16) },
         trustees: trustees.map((t) => ({ h: t.publicKey!, pok: t.keyProof as { c: string; z: string } })),
         allowRevote: rules.revote === true,
       };
+      checkBallotSize(election.contests);
       let h: string;
       try {
         h = Buffer.from(ristretto.enc(electionKey(election).h)).toString("hex");
@@ -358,7 +365,7 @@ export class ElectionsService {
       org: { name: e.org.name, verified: e.org.verifiedAt !== null },
       // 선택지의 순서는 ElectionJson.contests[].options 와 같다. 참고 자료는 여기에만 있고 선거 정의에는 들어가지 않는다.
       contests: e.contests.map((c) => ({
-        title: c.title, type: c.type,
+        title: c.title, type: c.type, ...(c.type === "RANKED" ? { ranked: c.ranked } : {}),
         options: c.options.map((o) => ({ label: o.label, number: o.number, materials: materialsOf(o.detail) })),
       })),
       opensAt: e.opensAt, closesAt: e.closesAt, boxUrl: this.config.boxPublicUrl, rules: e.rules,
@@ -391,7 +398,7 @@ export class ElectionsService {
     return {
       id: e.id, orgId: e.orgId, title: e.title, status: effectiveStatus(e, this.clock.now()), opensAt: e.opensAt, closesAt: e.closesAt,
       contests: e.contests.map((c) => ({
-        title: c.title, type: c.type, winRule: c.winRule,
+        title: c.title, type: c.type, winRule: c.winRule, ...(c.type === "RANKED" ? { ranked: c.ranked } : {}),
         options: c.options.map((o) => ({ label: o.label, number: o.number, detail: o.detail })),
       })),
       rules: e.rules, groupVersionId: e.groupVersionId, categoryFilter: e.categoryFilter,

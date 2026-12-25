@@ -4,7 +4,8 @@
 
 - 로그인(인포팀 계정 OIDC ID 토큰 검증 → 세션 JWT), 권한(RBAC + ACL), 명단 올리기와 버전 관리, 선거 초안·확정·종료·개표 결과 저장·공표, 투표율, 감사 로그를 맡습니다.
 - 비밀투표의 투표권은 은닉 서명으로 발급합니다. 이 서비스는 가려진 값에만 서명하고, 가려진 값도 서명도 저장하지 않습니다. **이 DB에는 "누가 투표권을 받았는지"까지만 있고 표의 내용은 없습니다.** 표는 다른 저장소·다른 DB인 [gpyo-box](https://github.com/hoony6134/gpyo-box)에만 있습니다.
-- 표를 열 수 있는 키는 이 서비스에 없습니다. 개표는 투표함의 공개 게시판을 받아 `gpyo-crypto` 의 `verifyBoard` 로 전부 다시 검증한 뒤 결과만 저장합니다.
+- 표를 열 수 있는 키는 이 서비스에 없습니다. 개표는 투표함의 공개 게시판을 받아 `gpyo-crypto` 의 `verifyBoard` 와 같은 확인(투표권 서명, 표의 증명, 체인, 복호화 증명, 득표)을 전부 다시 한 뒤 결과만 저장합니다. 표가 많으면 이 확인이 한 요청에 끝나지 않으므로, 어디까지 했는지 저장해 두고 다음 요청에서 이어서 합니다(`src/elections/board-check.ts`).
+- 문항 유형은 하나 고르기(`SINGLE`), 찬반(`YES_NO`), 순위 선택(`RANKED`)입니다. 순위 선택은 후보 3명 이상에서 1·2순위를 받고, 조합별 표 수에서 탈락·이양을 계산해 결과에 싣습니다(`src/elections/ranked.ts`).
 - 암호 규약은 [gpyo-crypto/PROTOCOL.md](https://github.com/hoony6134/gpyo-crypto/blob/main/PROTOCOL.md) 입니다. 암호 코드는 여기서 다시 구현하지 않고 `gpyo-crypto` 를 그대로 씁니다.
 
 ## 실행
@@ -38,6 +39,7 @@ OpenAPI 문서는 `GET /v1/docs-json` 입니다(웹 앱이 이 문서로 타입�
 | `ISSUER_KEK` | 선거별 RSA 발급 키의 비밀값을 감싸는 AES-256-GCM 키. 16진 64자 |
 | `BOX_URL`, `BOX_PUBLIC_URL` | 투표함 주소(이 서비스가 부르는 주소 / 브라우저에 알려 주는 주소) |
 | `BOX_SIGNING_KEY` | 투표함 내부 호출 서명용 Ed25519 비밀키. 16진 64자. `npm run box-key` 로 키 쌍을 만들고 공개키를 gpyo-box 의 `API_VERIFY_KEY` 에 넣습니다 |
+| `TALLY_BUDGET_MS` | 개표 요청 한 번이 게시판 검증에 쓰는 시간(ms). 기본 25000. 넘으면 진행 상황을 저장하고 202 를 돌려주며, 다시 요청하면 이어서 합니다 |
 
 인포팀 계정의 실제 발급자·클레임 이름은 클라이언트 등록 때 확인해 채워야 합니다. 지금까지는 로컬에서 만든 JWKS 로만 시험했습니다.
 
@@ -86,7 +88,7 @@ api/index.ts      Vercel 함수 진입점
 
 ## 배포 (Vercel)
 
-`main` 에 푸시하면 Vercel 이 배포합니다. 빌드할 때 `prisma migrate deploy` 로 스키마를 적용합니다. 확정·개표 요청은 수 초가 걸릴 수 있습니다(RSA 키 생성, 게시판 전체 검증).
+`main` 에 푸시하면 Vercel 이 배포합니다. 빌드할 때 `prisma migrate deploy` 로 스키마를 적용합니다. 확정 요청은 수 초가 걸릴 수 있습니다(RSA 키 생성). 개표 요청은 게시판 전체를 검증하는데, 한 번에 `TALLY_BUDGET_MS`(기본 25초)까지만 쓰고 끝나지 않으면 202 를 돌려주므로 함수의 실행 시간 상한(`vercel.json` 의 `maxDuration` 60초)을 넘지 않습니다.
 
 ## 라이선스
 

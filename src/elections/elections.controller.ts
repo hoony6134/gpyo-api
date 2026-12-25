@@ -1,9 +1,10 @@
-import { Body, Controller, Get, HttpCode, Param, Patch, Post, Put } from "@nestjs/common";
+import { Body, Controller, Get, HttpCode, Param, Patch, Post, Put, Res } from "@nestjs/common";
 import { ApiBearerAuth, ApiOkResponse, ApiTags } from "@nestjs/swagger";
+import type { Response } from "express";
 import { CurrentUser, Public, RequirePerm, type RequestUser } from "../auth/decorators.js";
 import {
   CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, IdResponse, PatchElectionRequest, ResultResponse,
-  TokenRequest, TokenResponse, TrusteeKeyRequest, TrusteesRequest, TurnoutResponse,
+  TallyResponse, TieBreakRequest, TokenRequest, TokenResponse, TrusteeKeyRequest, TrusteesRequest, TurnoutResponse,
 } from "./dto.js";
 import { ElectionsService } from "./elections.service.js";
 import { TallyService } from "./tally.service.js";
@@ -112,12 +113,35 @@ export class ElectionAdminController {
     return this.elections.admin(id);
   }
 
+  /**
+   * 개표. 게시판 전체를 검증한 뒤 결과를 저장한다(200, status TALLIED).
+   * 표가 많아 한 번에 끝나지 않으면 202 와 `verifying: { verified, total }` 을 주고, 다시 부르면 이어서 한다.
+   */
   @Post("elections/:id/tally")
   @HttpCode(200)
   @RequirePerm("tally.run", "ELECTION", "id")
+  @ApiOkResponse({ type: TallyResponse })
+  async tally(@CurrentUser() user: RequestUser, @Param("id") id: string, @Res({ passthrough: true }) res: Response): Promise<TallyResponse> {
+    const r = await this.tallies.tally(user, id);
+    if (r.verifying) res.status(202);
+    return r;
+  }
+
+  /** 개표한 결과를 공표 전에 본다. */
+  @Get("elections/:id/tally")
+  @RequirePerm("tally.run", "ELECTION", "id")
+  @ApiOkResponse({ type: ResultResponse })
+  tallied(@Param("id") id: string): Promise<ResultResponse> {
+    return this.tallies.preview(id);
+  }
+
+  /** 순위 선택 문항의 최저 득표 동률을 선거관리 기구의 결정(탈락 순서)으로 푼다. 공표 전에만. */
+  @Post("elections/:id/tally/tie-break")
+  @HttpCode(200)
+  @RequirePerm("tally.run", "ELECTION", "id")
   @ApiOkResponse({ type: IdResponse })
-  tally(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<IdResponse> {
-    return this.tallies.tally(user, id);
+  tieBreak(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: TieBreakRequest) {
+    return this.tallies.tieBreak(user, id, body.contest, body.order);
   }
 
   @Post("elections/:id/publish")

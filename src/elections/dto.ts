@@ -2,13 +2,14 @@ import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { BallotType, TurnoutVisibility } from "@prisma/client";
 import { Type } from "class-transformer";
 import {
-  ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsEnum, IsIn, IsInt, IsISO8601, IsNotEmpty, IsObject, IsOptional, IsString,
+  ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsISO8601, IsNotEmpty, IsObject, IsOptional, IsString,
   Matches, Max, MaxLength, Min, ValidateNested,
 } from "class-validator";
 
 import { MATERIAL_KINDS, type MaterialKind } from "./materials.js";
+import { DENOMINATORS, TIE_BREAKS } from "./ranked.js";
 
-export const CONTEST_TYPES = ["SINGLE", "YES_NO"] as const;
+export const CONTEST_TYPES = ["SINGLE", "YES_NO", "RANKED"] as const;
 
 export class OptionInput {
   @ApiProperty({ example: "기호 1 김지스트" })
@@ -29,12 +30,36 @@ export class OptionInput {
   detail?: Record<string, unknown>;
 }
 
+export class RankedInput {
+  @ApiPropertyOptional({ enum: [2], description: "적을 수 있는 순위 수. 2 만 받는다 (기본 2)" })
+  @IsOptional() @IsIn([2])
+  depth?: number;
+
+  @ApiPropertyOptional({ description: "아무 순위도 적지 않는 표(기권)를 받을지. 기본 false" })
+  @IsOptional() @IsBoolean()
+  allowBlank?: boolean;
+
+  @ApiPropertyOptional({
+    enum: DENOMINATORS,
+    description: "과반의 분모. continuing(기본): 유효 투표에서 그 단계까지 기권 처리된 표를 뺀다, valid: 유효 투표 전체, counted: 기권표까지 포함한 전체",
+  })
+  @IsOptional() @IsIn(DENOMINATORS)
+  denominator?: (typeof DENOMINATORS)[number];
+
+  @ApiPropertyOptional({
+    enum: TIE_BREAKS,
+    description: "최저 득표가 같을 때. stop(기본): 멈추고 선거관리 기구가 정한다, lookback: 앞 단계에서 덜 얻은 후보가 탈락한다",
+  })
+  @IsOptional() @IsIn(TIE_BREAKS)
+  tieBreak?: (typeof TIE_BREAKS)[number];
+}
+
 export class ContestInput {
   @ApiProperty({ example: "제16대 G하우스장 선거" })
   @IsString() @IsNotEmpty() @MaxLength(200)
   title!: string;
 
-  @ApiProperty({ enum: CONTEST_TYPES, description: "SINGLE: 하나 고르기, YES_NO: 찬반. 순위 선택은 아직 지원하지 않는다" })
+  @ApiProperty({ enum: CONTEST_TYPES, description: "SINGLE: 하나 고르기, YES_NO: 찬반, RANKED: 순위 선택(후보 3명 이상, 1·2순위)" })
   @IsIn(CONTEST_TYPES)
   type!: (typeof CONTEST_TYPES)[number];
 
@@ -45,6 +70,10 @@ export class ContestInput {
   @ApiPropertyOptional({ type: Object, description: "당선·가결 기준. 예: { kind: \"PLURALITY\" }" })
   @IsOptional() @IsObject()
   winRule?: Record<string, unknown>;
+
+  @ApiPropertyOptional({ type: RankedInput, description: "RANKED 문항의 설정. 다른 유형에 보내면 400 INVALID_CONTEST" })
+  @IsOptional() @ValidateNested() @Type(() => RankedInput)
+  ranked?: RankedInput;
 }
 
 export class CreateElectionRequest {
@@ -196,9 +225,17 @@ export class VoterOptionDto {
   @ApiProperty({ type: [MaterialDto], description: "참고 자료 링크. 없으면 빈 배열" }) materials!: MaterialDto[];
 }
 
+export class RankedSettingsDto {
+  @ApiProperty() depth!: number;
+  @ApiProperty() allowBlank!: boolean;
+  @ApiProperty({ enum: DENOMINATORS }) denominator!: string;
+  @ApiProperty({ enum: TIE_BREAKS }) tieBreak!: string;
+}
+
 export class VoterContestDto {
   @ApiProperty() title!: string;
   @ApiProperty() type!: string;
+  @ApiPropertyOptional({ type: RankedSettingsDto, description: "RANKED 문항의 설정(기본값을 채운 값). 다른 유형에는 없다" }) ranked?: unknown;
   @ApiProperty({ type: [VoterOptionDto], description: "ElectionJson.contests[].options 와 같은 순서" }) options!: VoterOptionDto[];
 }
 
@@ -239,6 +276,7 @@ export class ContestDto {
   @ApiProperty() title!: string;
   @ApiProperty() type!: string;
   @ApiProperty({ type: Object, nullable: true }) winRule!: unknown;
+  @ApiPropertyOptional({ type: RankedSettingsDto, description: "RANKED 문항의 설정(기본값을 채운 값). 다른 유형에는 없다" }) ranked?: unknown;
   @ApiProperty({ type: [OptionDto] }) options!: OptionDto[];
 }
 
@@ -275,8 +313,17 @@ export class ElectionAdminView {
 }
 
 export class ResultResponse {
-  @ApiProperty({ type: "array", items: { type: "array", items: { type: "number" } }, description: "[문항][선택지] 득표" }) counts!: number[][];
-  @ApiProperty({ type: Object }) outcome!: unknown;
+  @ApiProperty({
+    type: "array", items: { type: "array", items: { type: "number" } },
+    description: "[문항][칸] 득표. 칸은 단일 선택·찬반이면 선택지, 순위 선택이면 순위 조합이다(조합의 순서는 outcome.contests[k].ranked.tuples)",
+  })
+  counts!: number[][];
+
+  @ApiProperty({
+    type: Object,
+    description: "{ turnoutPct, quorum, contests[] }. 순위 선택 문항은 contests[k].type 이 \"ranked\" 이고 contests[k].ranked 에 단계별 탈락·이양 결과가 있다",
+  })
+  outcome!: unknown;
   @ApiProperty() electorate!: number;
   @ApiProperty() issued!: number;
   @ApiProperty() ballots!: number;
@@ -287,4 +334,26 @@ export class ResultResponse {
 export class IdResponse {
   @ApiProperty() id!: string;
   @ApiProperty() status!: string;
+}
+
+export class TallyVerifyingDto {
+  @ApiProperty({ description: "앞에서부터 검증을 마친 게시판 기록 수" }) verified!: number;
+  @ApiProperty({ description: "게시판 기록 수" }) total!: number;
+}
+
+export class TallyResponse extends IdResponse {
+  @ApiPropertyOptional({
+    type: TallyVerifyingDto,
+    description: "게시판 검증이 아직 끝나지 않았을 때만 온다(HTTP 202). 같은 요청을 다시 보내면 이어서 한다",
+  })
+  verifying?: TallyVerifyingDto;
+}
+
+export class TieBreakRequest {
+  @ApiProperty({ description: "문항 번호(0부터)" }) @IsInt() @Min(0) @Max(63)
+  contest!: number;
+
+  @ApiProperty({ type: [Number], description: "선거관리 기구가 정한 탈락 순서(후보 번호, 0부터). 동률인 후보 가운데 앞에 적힌 후보가 먼저 탈락한다" })
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(128) @ArrayUnique() @IsInt({ each: true }) @Min(0, { each: true })
+  order!: number[];
 }

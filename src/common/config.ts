@@ -27,6 +27,8 @@ export class AppConfig {
   boxPublicUrl!: string;
   /** 내부 호출 서명용 Ed25519 비밀키 (32바이트) */
   boxSigningKey!: Uint8Array;
+  /** 개표 요청 한 번이 게시판 검증에 쓰는 시간(ms). 넘으면 멈추고 다음 요청에서 이어서 한다 */
+  tallyBudgetMs!: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -84,5 +86,7 @@ export function loadConfig(env: Env = process.env): AppConfig {
   c.boxUrl = stripSlash(required(env, "BOX_URL"));
   c.boxPublicUrl = stripSlash(env.BOX_PUBLIC_URL?.trim() || c.boxUrl);
   c.boxSigningKey = hexBytes(env, "BOX_SIGNING_KEY", 32);
+  c.tallyBudgetMs = Number(env.TALLY_BUDGET_MS ?? 25_000);
+  if (!Number.isFinite(c.tallyBudgetMs) || c.tallyBudgetMs < 0) throw new Error("TALLY_BUDGET_MS: 0 이상이어야 합니다");
   return c;
 }
