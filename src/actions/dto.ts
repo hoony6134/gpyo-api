@@ -48,7 +48,11 @@ export class ActionApprovalDto {
 }
 
 export class ActionChangeDto {
-  @ApiProperty({ enum: ["EXCLUDE", "ADD", "UPDATE", "REMOVE", "RETAKE", "CLEAR"], description: "EXCLUDE 는 선거인 제외, 나머지는 투표 시작 전 명부 수정" }) op!: string;
+  @ApiProperty({
+    enum: ["EXCLUDE", "ADD", "UPDATE", "REMOVE", "RETAKE", "CLEAR", "MARK_INVALID", "MARK_VALID"],
+    description: "EXCLUDE 는 선거인 제외, MARK_INVALID · MARK_VALID 는 명부 없는 선거의 참여자 무효 표시와 되돌리기, 나머지는 투표 시작 전 명부 수정",
+  }) op!: string;
+  @ApiPropertyOptional({ description: "무효 표시나 되돌리기의 대상 수" }) count?: number;
   @ApiProperty({ type: String, nullable: true }) studentId!: string | null;
   @ApiProperty({ type: String, nullable: true, description: "추가·수정이면 새 이름, 삭제면 지울 사람의 이름" }) name!: string | null;
   @ApiProperty({ type: String, nullable: true }) category!: string | null;

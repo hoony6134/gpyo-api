@@ -15,6 +15,7 @@ import type { OpenBallotList, ReleaseResponse, ResultResponse, TallyResponse } f
 import { electionJsonOf, ElectionsService, extensionDto } from "./elections.service.js";
 import { LifecycleService } from "./lifecycle.service.js";
 import { materialsOf } from "./materials.js";
+import { turnoutCountsById } from "./open-electorate.js";
 import { type ContestSpec, decideContest, type Decision, isAbstainOption, rankedDecision } from "./outcome.js";
 import { isRanked, rankedContestOutcome, type RankedContestOutcome } from "./ranked.js";
 import { effectiveStatus, pct, quorumOf, type Rules } from "./status.js";
@@ -66,12 +67,9 @@ export class TallyService {
     }));
   }
 
-  private async turnoutOf(tx: Tx | PrismaService, id: string) {
-    const [electorate, issued] = await Promise.all([
-      tx.electorateEntry.count({ where: { electionId: id } }),
-      tx.electorateEntry.count({ where: { electionId: id, tokenIssuedAt: { not: null } } }),
-    ]);
-    return { electorate, issued };
+  /** 분모와 참여 수. 명부 없는 선거는 분모가 전체 학생 수이고, 개표 기준은 무효로 표시한 참여자를 뺀 valid 로 견준다. */
+  private turnoutOf(tx: Tx | PrismaService, id: string) {
+    return turnoutCountsById(tx, id);
   }
 
   /**
@@ -96,14 +94,14 @@ export class TallyService {
       if (status === "TALLIED" || status === "PUBLISHED") return { id, status, released: true };
       if (status !== "CLOSED") throw conflict("ELECTION_NOT_CLOSED", "투표가 끝난 뒤에만 개표할 수 있습니다.");
       const t = await this.turnoutOf(tx, id);
-      const q = quorumOf(e.rules as Rules, t.electorate, t.issued);
+      const q = quorumOf(e.rules as Rules, t.electorate, t.valid);
       if (q.quorumMet === false) throw LifecycleService.quorumShortfall();
       if (e.ballotType !== "SECRET" || q.quorumMet === null || e.tallyReleasedAt) return { id, status, released: true };
       await tx.election.update({ where: { id }, data: { tallyReleasedAt: now } });
       await this.box.releaseDecryptions(id);
       await this.audit.append({
         actorId: user.id, action: "election.tally.release", resourceType: "ELECTION", resourceId: id,
-        detail: { ...t, quorumPct: q.quorumPct, turnoutPct: pct(t.issued, t.electorate) },
+        detail: { electorate: t.electorate, issued: t.issued, ...(t.invalid > 0 ? { invalid: t.invalid, valid: t.valid } : {}), quorumPct: q.quorumPct, turnoutPct: pct(t.valid, t.electorate) },
       }, tx);
       return { id, status, released: true };
     }, { timeout: 60_000, maxWait: 15_000 });
@@ -115,8 +113,8 @@ export class TallyService {
       const e = await this.elections.lock(tx, id);
       if (e.status !== "FROZEN") throw conflict("ALREADY_TALLIED", "이미 개표한 선거입니다.");
       const rules = e.rules as Rules;
-      const { electorate, issued } = await this.turnoutOf(tx, id);
-      const quorum = quorumOf(rules, electorate, issued);
+      const { electorate, issued, valid } = await this.turnoutOf(tx, id);
+      const quorum = quorumOf(rules, electorate, valid);
       if (quorum.quorumMet === false) throw LifecycleService.quorumShortfall();
       const specs = await this.specs(tx, id, rules);
       const [rows, excludedRows] = await Promise.all([
@@ -138,7 +136,7 @@ export class TallyService {
       // 게시판이 없으므로 집계에 쓴 표 전체의 해시를 남긴다. 같은 표 목록이면 같은 값이 나온다.
       const boardHeadHash = sha256Hex(canonicalJson({ electionId: id, ballots: counted.map((r) => ({ userId: r.userId, choices: r.choices })) }));
       const contests = outcomeOf(specs.map((c) => c.title), counts);
-      const outcome: Outcome = { turnoutPct: pct(issued, electorate), quorum, contests, decisions: specs.map((c, k) => decideContest(c, counts[k], electorate)) };
+      const outcome: Outcome = { turnoutPct: pct(valid, electorate), quorum, contests, decisions: specs.map((c, k) => decideContest(c, counts[k], electorate)) };
       await tx.tallyResult.create({
         data: {
           electionId: id, electorateCount: electorate, issuedCount: issued, ballotCount: counted.length, ineligibleCount: ineligible,
@@ -172,7 +170,7 @@ export class TallyService {
     if (before.ballotType === "OPEN") return this.tallyOpen(user, id);
     // 개표 기준에 못 미친 선거는 게시판을 읽기도 전에 거절한다. 트랜잭션 안에서 한 번 더 확인한다.
     const early = await this.turnoutOf(this.prisma, id);
-    if (quorumOf(before.rules as Rules, early.electorate, early.issued).quorumMet === false) throw LifecycleService.quorumShortfall();
+    if (quorumOf(before.rules as Rules, early.electorate, early.valid).quorumMet === false) throw LifecycleService.quorumShortfall();
     const expected = electionJsonOf(before)!;
 
     const fail = async (status: number, code: string, message: string, detail?: string): Promise<never> => {
@@ -214,14 +212,13 @@ export class TallyService {
     return this.prisma.$transaction(async (tx) => {
       const e = await this.elections.lock(tx, id);
       if (e.status !== "FROZEN") throw conflict("ALREADY_TALLIED", "이미 개표한 선거입니다.");
-      const [electorate, issued, ineligible, reissued] = await Promise.all([
-        tx.electorateEntry.count({ where: { electionId: id } }),
-        tx.electorateEntry.count({ where: { electionId: id, tokenIssuedAt: { not: null } } }),
+      const [{ electorate, issued, valid }, ineligible, reissued] = await Promise.all([
+        this.turnoutOf(tx, id),
         tx.electorateEntry.count({ where: { electionId: id, tokenIssuedAt: { not: null }, ineligibleAt: { not: null } } }),
         tx.electorateEntry.aggregate({ where: { electionId: id }, _sum: { reissueCount: true } }),
       ]);
       const rules = e.rules as Rules;
-      const quorum = quorumOf(rules, electorate, issued);
+      const quorum = quorumOf(rules, electorate, valid);
       if (quorum.quorumMet === false) throw LifecycleService.quorumShortfall();
       const specs = await this.specs(tx, id, rules);
       const reissueCount = reissued._sum.reissueCount ?? 0;
@@ -234,7 +231,7 @@ export class TallyService {
       const contests: Outcome["contests"] = outcomeOf(expected.contests.map((c) => c.title ?? ""), counts)
         .map((c, k) => (isRanked(expected.contests[k]) ? rankedContestOutcome(expected.contests[k], counts[k]) : c));
       const outcome: Outcome = {
-        turnoutPct: pct(issued, electorate), quorum, contests,
+        turnoutPct: pct(valid, electorate), quorum, contests,
         decisions: contests.map((c, k) => decisionOf(c, specs[k], counts[k] ?? [], electorate)),
       };
       await tx.tallyResult.create({
@@ -330,8 +327,8 @@ export class TallyService {
     if (e.status === "CLOSED_UNOPENED") {
       const t = await this.turnoutOf(this.prisma, id);
       return {
-        status: e.status, ballotType: e.ballotType, ...none, ...t,
-        outcome: { turnoutPct: pct(t.issued, t.electorate), quorum: quorumOf(e.rules as Rules, t.electorate, t.issued), contests: [], decisions: [] },
+        status: e.status, ballotType: e.ballotType, ...none, electorate: t.electorate, issued: t.issued,
+        outcome: { turnoutPct: pct(t.valid, t.electorate), quorum: quorumOf(e.rules as Rules, t.electorate, t.valid), contests: [], decisions: [] },
         ...tail,
       };
     }

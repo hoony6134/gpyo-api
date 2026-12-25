@@ -14,6 +14,8 @@ import { ElectionAdminController, VoterController } from "./elections/elections.
 import { ElectionsService } from "./elections/elections.service.js";
 import { ElectorateService } from "./elections/electorate.service.js";
 import { LifecycleService } from "./elections/lifecycle.service.js";
+import { ParticipantsController } from "./elections/participants.controller.js";
+import { ParticipantsService } from "./elections/participants.service.js";
 import { TallyService } from "./elections/tally.service.js";
 import { VotingService } from "./elections/voting.service.js";
 import { AdminController } from "./rbac/admin.controller.js";
@@ -27,7 +29,7 @@ import { VaultController } from "./vault/vault.controller.js";
 import { VaultService } from "./vault/vault.service.js";
 
 @Module({
-  controllers: [AuthController, AdminController, OrgQuotaController, RostersController, GroupAdminController, VoterController, ElectionAdminController, RequestsController, VaultController, ActionsController],
+  controllers: [AuthController, AdminController, OrgQuotaController, RostersController, GroupAdminController, VoterController, ElectionAdminController, RequestsController, VaultController, ActionsController, ParticipantsController],
   providers: [
     { provide: AppConfig, useFactory: () => loadConfig() },
     { provide: BoxClient, useClass: HttpBoxClient },
@@ -43,6 +45,7 @@ import { VaultService } from "./vault/vault.service.js";
     RequestsService,
     VaultService,
     ElectorateService,
+    ParticipantsService,
     LifecycleService,
     ActionsService,
   ],

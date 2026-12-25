@@ -5,8 +5,10 @@ import { BoxClient } from "../box/box-client.js";
 import { ApiError, badRequest, conflict, unprocessable } from "../common/errors.js";
 import type { Tx } from "../common/prisma.service.js";
 import type { Permission } from "../rbac/permissions.js";
-import { type ElectorateChange, ElectorateService, participationBlock } from "./electorate.service.js";
+import { type ElectorateChange, ElectorateService, openElectorate, participationBlock } from "./electorate.service.js";
+import { type MarkChange, ParticipantsService } from "./participants.service.js";
 import { electionJsonOf } from "./elections.service.js";
+import { turnoutCounts } from "./open-electorate.js";
 import { effectiveStatus, extensionRuleOf, quorumOf, type Rules } from "./status.js";
 
 /** 사유의 길이 한도 */
@@ -29,7 +31,7 @@ export const KIND_PERMISSION: Record<LifecycleKind, Permission> = {
   ROSTER_CHANGE_AFTER_FREEZE: "eligibility.review",
 };
 
-export type ActionPayload = { reason: string; closesAt?: string; studentId?: string } & Partial<ElectorateChange>;
+export type ActionPayload = { reason: string; closesAt?: string; studentId?: string } & Partial<ElectorateChange> & Partial<MarkChange>;
 
 /**
  * 행위를 발의하거나 승인하는 데 필요한 권한. "확정 후 명부 변경" 가운데 선거인 제외는 심사 권한으로,
@@ -46,13 +48,12 @@ const reasonOf = (raw: unknown, required: boolean): string => {
   return reason;
 };
 
-const counts = async (tx: Tx, electionId: string) => {
-  const [electorate, issued] = await Promise.all([
-    tx.electorateEntry.count({ where: { electionId } }),
-    tx.electorateEntry.count({ where: { electionId, tokenIssuedAt: { not: null } } }),
-  ]);
-  return { electorate, issued };
+/** 분모와 참여 수. 명부 없는 선거는 무효로 표시한 참여자를 뺀 valid 로 개표 기준을 견준다 (명부 방식에서는 issued 와 같다). */
+const counts = async (tx: Tx, e: Election) => {
+  const c = await turnoutCounts(tx, e);
+  return e.electorateMode === "OPEN" ? c : { electorate: c.electorate, issued: c.issued };
 };
+const votedOf = (c: { issued: number; valid?: number }) => c.valid ?? c.issued;
 
 /**
  * 선거의 상태를 바꾸는 민감한 행위: 연장, 조기 종료, 취소, 미개표 종결, 무효 처리, 투표자 명단 추출, 확정 후 명부 제외.
@@ -61,7 +62,10 @@ const counts = async (tx: Tx, electionId: string) => {
  */
 @Injectable()
 export class LifecycleService {
-  constructor(private readonly audit: AuditService, private readonly box: BoxClient, private readonly electorate: ElectorateService) {}
+  constructor(
+    private readonly audit: AuditService, private readonly box: BoxClient, private readonly electorate: ElectorateService,
+    private readonly participants: ParticipantsService,
+  ) {}
 
   /** 요청 본문에서 행위에 필요한 값만 추려 검증한다. 저장되는 payload 가 된다. */
   parse(kind: LifecycleKind, body: Record<string, unknown>): ActionPayload {
@@ -72,6 +76,8 @@ export class LifecycleService {
         return { reason: reasonOf(body.reason, true), closesAt: closesAt.toISOString() };
       }
       case "ROSTER_CHANGE_AFTER_FREEZE": {
+        // 명부 없는 선거의 참여자 무효 표시와 되돌리기. 사유는 무효로 표시할 때만 꼭 받는다(check 에서 확인).
+        if (body.mark !== undefined) return { reason: reasonOf(body.reason, false), ...this.participants.parse(body) };
         // 투표 시작 전 명부 수정. 사유는 확정한 선거에서만 꼭 받는다(check 에서 확인).
         if (body.op !== undefined) return { reason: reasonOf(body.reason, false), ...this.electorate.parse(body) };
         const studentId = typeof body.studentId === "string" ? body.studentId.trim() : "";
@@ -94,8 +100,8 @@ export class LifecycleService {
         if (status !== "OPEN" && status !== "CLOSED") throw conflict("ELECTION_NOT_OPEN", "투표 중이거나 마감한 뒤 개표 전인 선거만 연장할 수 있습니다.");
         const rule = extensionRuleOf(rules);
         if (!rule) throw conflict("EXTENSION_NOT_ALLOWED", "연장을 허용하지 않은 선거입니다.");
-        const c = await counts(tx, e.id);
-        const q = quorumOf(rules, c.electorate, c.issued);
+        const c = await counts(tx, e);
+        const q = quorumOf(rules, c.electorate, votedOf(c));
         if (q.quorumMet === null) throw conflict("EXTENSION_NEEDS_QUORUM", "개표 기준이 없는 선거는 연장할 수 없습니다.");
         if (q.quorumMet) throw conflict("QUORUM_MET", "개표 기준을 이미 충족한 선거는 연장할 수 없습니다.");
         const rounds = await tx.extension.findMany({ where: { electionId: e.id }, orderBy: { round: "asc" } });
@@ -132,6 +138,8 @@ export class LifecycleService {
         return;
       }
       case "ROSTER_CHANGE_AFTER_FREEZE": {
+        if (p.mark) return this.participants.check(tx, e, p as MarkChange, p.reason, now);
+        if (e.electorateMode === "OPEN") throw openElectorate();
         if (p.op) {
           if (e.status !== "DRAFT" && !p.reason) throw badRequest("사유를 적어 주세요.", "VALIDATION_FAILED");
           return this.electorate.check(tx, e, p as ElectorateChange, now);
@@ -157,7 +165,7 @@ export class LifecycleService {
       case "EXTEND": {
         const closesAt = new Date(p.closesAt!);
         const round = (await tx.extension.count({ where: { electionId: e.id } })) + 1;
-        const turnout = await counts(tx, e.id);
+        const turnout = await counts(tx, e);
         await tx.extension.create({
           data: { electionId: e.id, round, startsAt: e.closesAt, endsAt: closesAt, actionId: ctx.actionId, reason: p.reason, decidedById: ctx.actorId, createdAt: now },
         });
@@ -182,8 +190,8 @@ export class LifecycleService {
         return {};
       }
       case "CLOSE_UNOPENED": {
-        const turnout = await counts(tx, e.id);
-        const q = quorumOf(e.rules as Rules, turnout.electorate, turnout.issued);
+        const turnout = await counts(tx, e);
+        const q = quorumOf(e.rules as Rules, turnout.electorate, votedOf(turnout));
         await tx.election.update({ where: { id: e.id }, data: { status: "CLOSED_UNOPENED", endedAt: now, endedReason: p.reason } });
         if (secret) await this.box.seal(e.id);
         await log("election.close_unopened", { ...turnout, quorumPct: q.quorumPct, quorumMet: q.quorumMet });
@@ -196,11 +204,12 @@ export class LifecycleService {
       }
       case "EXPORT_VOTER_LIST": {
         // 참여 현황 열람을 허락한 기록. 실제로 본 일과 내보낸 일은 그때마다 따로 남는다.
-        const turnout = await counts(tx, e.id);
+        const turnout = await counts(tx, e);
         await log("participation.access", turnout);
         return {};
       }
       case "ROSTER_CHANGE_AFTER_FREEZE": {
+        if (p.mark) return this.participants.execute(tx, e, p as MarkChange, p.reason, ctx.actorId, now, log);
         if (p.op) return this.electorate.execute(tx, e, p as ElectorateChange, now, log);
         const entry = await tx.electorateEntry.findUniqueOrThrow({ where: { electionId_studentId: { electionId: e.id, studentId: p.studentId! } } });
         await tx.electorateEntry.update({ where: { id: entry.id }, data: { ineligibleAt: now, ineligibleReason: p.reason } });

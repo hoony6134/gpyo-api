@@ -28,6 +28,9 @@ const isLifecycle = (k: string): k is LifecycleKind => (LIFECYCLE_KINDS as reado
 /** 승인하는 사람이 볼 명부 변경 내용. 선거인 제외와 투표 시작 전 명부 수정에만 있다. */
 const changeOf = (kind: string, p: ActionPayload): ActionChangeDto | null => {
   if (kind !== "ROSTER_CHANGE_AFTER_FREEZE") return null;
+  const none = { studentId: null, name: null, category: null, was: null, rosterLabel: null, categoryFilter: null };
+  // 참여자 무효 표시: 승인하는 사람은 참여자 화면에서 대상을 본다. 여기에는 몇 명인지만 싣는다.
+  if (p.mark) return { op: p.mark === "INVALID" ? "MARK_INVALID" : "MARK_VALID", ...none, count: p.entryIds?.length ?? 0 };
   if (!p.op) return { op: "EXCLUDE", studentId: p.studentId ?? null, name: null, category: null, was: null, rosterLabel: null, categoryFilter: null };
   return {
     op: p.op, studentId: p.studentId ?? null, name: p.name ?? null, category: p.category ?? null, was: p.was ?? null,
@@ -101,7 +104,7 @@ export class ActionsService {
         return { id: electionId, status: effectiveStatus(after, now), action: null, ...extra };
       }
       // 같은 종류의 요청은 한 번에 하나만 둔다. 명부 수정은 사람마다 따로 요청하므로 여러 건을 함께 둘 수 있다.
-      const pending = payload.op ? null : await tx.pendingAction.findFirst({ where: { electionId, kind, status: "PENDING" }, select: { id: true } });
+      const pending = payload.op || payload.mark ? null : await tx.pendingAction.findFirst({ where: { electionId, kind, status: "PENDING" }, select: { id: true } });
       if (pending) throw conflict("ACTION_PENDING", "같은 요청이 이미 승인을 기다리고 있습니다.");
       const created = await tx.pendingAction.create({
         data: {
@@ -112,7 +115,7 @@ export class ActionsService {
       });
       await this.audit.append({
         actorId: user.id, action: "action.propose", resourceType: "ELECTION", resourceId: electionId,
-        detail: { actionId: created.id, kind, requiredApprovals: need, ...(payload.closesAt ? { closesAt: payload.closesAt } : {}), ...(payload.op ? { op: payload.op } : {}) },
+        detail: { actionId: created.id, kind, requiredApprovals: need, ...(payload.closesAt ? { closesAt: payload.closesAt } : {}), ...(payload.op ? { op: payload.op } : {}), ...(payload.mark ? { mark: payload.mark, count: payload.entryIds?.length ?? 0 } : {}) },
       }, tx);
       return { id: electionId, status: effectiveStatus(e, now), action: this.dto(created, user.id, true) };
     }, TX_LONG);

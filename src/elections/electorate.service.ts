@@ -40,6 +40,8 @@ const PAGE_MAX = 200;
 
 const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 const locked = (code: string, message: string) => conflict(code, message);
+/** 명부 없는 선거에는 고칠 명부가 없다 */
+export const openElectorate = () => conflict("OPEN_ELECTORATE", "로그인한 모든 사용자가 참여하는 선거에는 선거인 명부가 없습니다.");
 const paging = (offsetQ: unknown, limitQ: unknown) => ({
   offset: Math.max(Math.floor(Number(offsetQ)) || 0, 0),
   limit: Math.min(Math.max(Math.floor(Number(limitQ)) || 50, 1), PAGE_MAX),
@@ -150,6 +152,7 @@ export class ElectorateService {
 
   /** 지금 명부를 고칠 수 있는지. 투표가 시작됐거나 투표권이 나갔으면 고칠 수 없다. */
   async check(tx: Tx, e: Election, c: ElectorateChange, now: Date): Promise<void> {
+    if (e.electorateMode === "OPEN") throw openElectorate();
     const status = effectiveStatus(e, now);
     if (status !== "DRAFT" && status !== "FROZEN") {
       throw locked("ELECTORATE_LOCKED", "투표가 시작된 뒤에는 선거인 명부를 고칠 수 없습니다. 추가는 이의신청 심사로, 제외는 선거인 제외로 해 주세요.");
@@ -266,9 +269,11 @@ export class ElectorateService {
     const status = effectiveStatus(e, now);
     const q = text(query.q).slice(0, 100);
     const { offset, limit } = paging(query.offset, query.limit);
-    const where = { electionId, ...search(q) };
+    // 명부 없는 선거에는 보여 줄 명부가 없다. 참여자는 참여 현황 권한으로만 따로 본다(GET /participants).
+    const openMode = e.electorateMode === "OPEN";
+    const where = openMode ? { electionId, id: "" } : { electionId, ...search(q) };
     const [electorate, issued, total, rows] = await Promise.all([
-      this.prisma.electorateEntry.count({ where: { electionId } }),
+      openMode ? (e.electorateTotal ?? 0) : this.prisma.electorateEntry.count({ where: { electionId } }),
       this.prisma.electorateEntry.count({ where: { electionId, tokenIssuedAt: { not: null } } }),
       this.prisma.electorateEntry.count({ where }),
       this.prisma.electorateEntry.findMany({
@@ -276,7 +281,7 @@ export class ElectorateService {
         select: { id: true, studentId: true, name: true, category: true, source: true, ineligibleAt: true },
       }),
     ]);
-    const lockedReason = status !== "DRAFT" && status !== "FROZEN" ? "OPENED" : issued > 0 ? "TOKENS_ISSUED" : null;
+    const lockedReason = openMode ? "OPEN_ELECTORATE" : status !== "DRAFT" && status !== "FROZEN" ? "OPENED" : issued > 0 ? "TOKENS_ISSUED" : null;
     await this.audit.append({
       actorId: user.id, action: "electorate.view", resourceType: "ELECTION", resourceId: electionId,
       detail: { offset, limit, searched: q !== "", count: total },
@@ -294,7 +299,7 @@ export class ElectorateService {
    * 참여 현황을 볼 수 있는 상태인지, 승인이 필요한 선거라면 승인받은 열람이 있는지 확인한다.
    * 승인받은 열람은 요청한 사람이, 승인이 끝난 뒤 24시간 동안만 쓸 수 있다.
    */
-  private async participationAccess(user: RequestUser, electionId: string) {
+  async participationAccess(user: RequestUser, electionId: string) {
     const e = await this.prisma.election.findUnique({ where: { id: electionId } });
     if (!e) throw notFound("선거를 찾을 수 없습니다.");
     const now = this.clock.now();

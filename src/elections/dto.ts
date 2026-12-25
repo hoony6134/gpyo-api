@@ -7,6 +7,7 @@ import {
 } from "class-validator";
 
 import { MATERIAL_KINDS, type MaterialKind } from "./materials.js";
+import { ELECTORATE_MODES, ELECTORATE_NOTE_MAX, ELECTORATE_TOTAL_MAX } from "./open-electorate.js";
 import { DENOMINATORS, TIE_BREAKS } from "./ranked.js";
 
 export const CONTEST_TYPES = ["SINGLE", "YES_NO", "RANKED"] as const;
@@ -97,9 +98,21 @@ export class CreateElectionRequest {
   @IsObject()
   rules!: Record<string, unknown>;
 
-  @ApiProperty({ description: "선거인 명부로 쓸 명단 버전의 id" })
-  @IsString() @IsNotEmpty()
-  groupVersionId!: string;
+  @ApiPropertyOptional({ description: "선거인 명부로 쓸 명단 버전의 id. 명부 방식(ROSTER)이면 꼭 있어야 한다" })
+  @IsOptional() @IsString() @IsNotEmpty()
+  groupVersionId?: string;
+
+  @ApiPropertyOptional({ enum: ELECTORATE_MODES, description: "ROSTER(기본): 선거인 명부에 있는 사람, OPEN: 로그인한 모든 사용자(명부 없음)" })
+  @IsOptional() @IsIn(ELECTORATE_MODES)
+  electorateMode?: (typeof ELECTORATE_MODES)[number];
+
+  @ApiPropertyOptional({ description: "전체 학생 수. 명부 없는 선거의 분모이고 확정할 때 굳는다", minimum: 1 })
+  @IsOptional() @IsInt() @Min(1) @Max(ELECTORATE_TOTAL_MAX)
+  electorateTotal?: number;
+
+  @ApiPropertyOptional({ description: "전체 학생 수의 출처. 공고에 그대로 나간다", maxLength: ELECTORATE_NOTE_MAX })
+  @IsOptional() @IsString() @MaxLength(ELECTORATE_NOTE_MAX)
+  electorateNote?: string;
 
   @ApiPropertyOptional({ example: "G", description: "명단의 분류 열이 이 값인 사람만 선거인으로 삼는다" })
   @IsOptional() @IsString() @MaxLength(100)
@@ -142,6 +155,18 @@ export class PatchElectionRequest {
 
   @ApiPropertyOptional() @IsOptional() @IsString() @IsNotEmpty()
   groupVersionId?: string;
+
+  @ApiPropertyOptional({ enum: ELECTORATE_MODES, description: "OPEN 으로 바꾸면 지정한 명단과 미리 떠 둔 명부를 버린다" })
+  @IsOptional() @IsIn(ELECTORATE_MODES)
+  electorateMode?: (typeof ELECTORATE_MODES)[number];
+
+  @ApiPropertyOptional({ type: Number, nullable: true, minimum: 1 })
+  @IsOptional() @IsInt() @Min(1) @Max(ELECTORATE_TOTAL_MAX)
+  electorateTotal?: number | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, maxLength: ELECTORATE_NOTE_MAX })
+  @IsOptional() @IsString() @MaxLength(ELECTORATE_NOTE_MAX)
+  electorateNote?: string | null;
 
   @ApiPropertyOptional({ type: String, nullable: true, description: "null 이면 필터를 지운다" })
   @IsOptional() @IsString() @MaxLength(100)
@@ -207,6 +232,7 @@ export class ElectionListItem {
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
   @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
   @ApiProperty() eligible!: boolean;
+  @ApiProperty({ enum: ELECTORATE_MODES }) electorateMode!: string;
   @ApiProperty({ type: String, format: "date-time", nullable: true }) tokenIssuedAt!: Date | null;
   @ApiProperty({ description: "내가 이 선거의 개표 위원인지" }) trustee!: boolean;
   @ApiProperty({ description: "내가 이 선거의 관리 권한(진행 현황 조회 등)을 가졌는지" }) canManage!: boolean;
@@ -272,6 +298,9 @@ export class ElectionDetail {
   @ApiProperty({ enum: TurnoutVisibility }) turnoutVisibility!: TurnoutVisibility;
   @ApiProperty() turnoutRefreshMin!: number;
   @ApiProperty({ enum: BallotType }) ballotType!: BallotType;
+  @ApiProperty({ enum: ELECTORATE_MODES, description: "OPEN 이면 명부 없이 로그인한 모든 사용자가 참여한다" }) electorateMode!: string;
+  @ApiProperty({ type: Number, nullable: true, description: "전체 학생 수 (명부 없는 선거). 아니면 null" }) electorateTotal!: number | null;
+  @ApiProperty({ type: String, nullable: true, description: "그 수의 출처" }) electorateNote!: string | null;
   @ApiProperty({ type: [ExtensionDto], description: "연장 이력. 연장한 적이 없으면 빈 배열" }) extensions!: ExtensionDto[];
   @ApiProperty({ type: String, format: "date-time", nullable: true, description: "취소·미개표 종결·무효 처리한 시각" }) endedAt!: Date | null;
   @ApiProperty({ type: String, nullable: true, description: "그 사유" }) endedReason!: string | null;
@@ -281,6 +310,10 @@ export class ElectionDetail {
 export class TurnoutResponse {
   @ApiPropertyOptional({ description: "선거인 수. 30명 미만이면 빠진다" }) electorate?: number;
   @ApiPropertyOptional({ description: "투표권을 받은 사람 수. 30명 미만이면 빠진다" }) voted?: number;
+  @ApiPropertyOptional({ enum: ["OPEN"], description: "명부 없는 선거(로그인한 모든 사용자)에만 온다. 이때 electorate 는 관리자가 적은 전체 학생 수다" }) electorateMode?: "OPEN";
+  @ApiPropertyOptional({ type: String, nullable: true, description: "전체 학생 수의 출처 (명부 없는 선거)" }) electorateNote?: string | null;
+  @ApiPropertyOptional({ description: "무효로 표시한 참여자 수 (명부 없는 선거)" }) invalid?: number;
+  @ApiPropertyOptional({ description: "유효 참여 수 = voted − invalid (명부 없는 선거). 투표율과 개표 기준은 이 수로 견준다" }) valid?: number;
   @ApiProperty({ type: Number, nullable: true, description: "투표율(%). '마감 후에만' 설정이면 마감 전에는 null" }) pct!: number | null;
   @ApiProperty({ type: Number, nullable: true }) quorumPct!: number | null;
   @ApiProperty({ type: Boolean, nullable: true }) quorumMet!: boolean | null;
@@ -330,7 +363,12 @@ export class ElectionAdminView {
   @ApiProperty({ type: String, format: "date-time", nullable: true }) frozenAt!: Date | null;
   @ApiProperty({ type: String, nullable: true, description: "선거인 명부 해시. 확정할 때 정해지고, 투표 시작 전에 명부를 고치면 고친 명부의 값으로 바뀐다" }) rosterHash!: string | null;
   @ApiPropertyOptional({ description: "확정한 뒤 명부를 비운 상태. 명부가 다시 생길 때까지 투표가 열리지 않는다" }) electorateEmpty?: boolean;
-  @ApiProperty({ type: Number, nullable: true, description: "선거인 수. 확정 전에는 null" }) electorate!: number | null;
+  @ApiProperty({ type: Number, nullable: true, description: "선거인 수. 확정 전에는 null. 명부 없는 선거에서는 전체 학생 수" }) electorate!: number | null;
+  @ApiProperty({ enum: ELECTORATE_MODES }) electorateMode!: string;
+  @ApiProperty({ type: Number, nullable: true, description: "전체 학생 수 (명부 없는 선거). 초안에서는 아직 적지 않았을 수 있다" }) electorateTotal!: number | null;
+  @ApiProperty({ type: String, nullable: true, description: "그 수의 출처" }) electorateNote!: string | null;
+  @ApiProperty({ type: Number, nullable: true, description: "무효로 표시한 참여자 수 (명부 없는 선거). 확정 전에는 null" }) invalid!: number | null;
+  @ApiProperty({ type: Number, nullable: true, description: "유효 참여 수 = issued − invalid. 개표 기준은 이 수로 견준다" }) valid!: number | null;
   @ApiProperty({ type: Number, nullable: true, description: "투표권 발급 수" }) issued!: number | null;
   @ApiProperty({ type: Number, nullable: true, description: "투표함의 게시판 기록 수. 투표함에서 읽지 못하면 null" }) boxBallots!: number | null;
   @ApiProperty({ type: Number, nullable: true, description: "boxBallots 와 같은 값" }) ballots!: number | null;

@@ -9,6 +9,7 @@ import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
 import type { MyOpenBallot, TurnoutResponse } from "./dto.js";
 import { electionJsonOf, SMALL_ELECTORATE } from "./elections.service.js";
 import { openIssuerSecret } from "./issuer-key.js";
+import { turnoutCounts } from "./open-electorate.js";
 import { effectiveStatus, milestoneProgress, milestonesOf, pct, quorumOf, type Rules } from "./status.js";
 
 @Injectable()
@@ -34,12 +35,15 @@ export class VotingService {
     const deny = (reason: string, withActor: boolean) =>
       this.audit.append({ actorId: withActor ? user.id : null, action: "token.issue.denied", resourceType: "ELECTION", resourceId: electionId, detail: { reason } });
 
-    const entry = user.studentId
-      ? await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId: user.studentId } } })
+    // 명부 없는 선거: 로그인 문턱(학번이 인증된 학부생)을 넘은 사람은 누구나 받는다. 참여 기록은 발급할 때 생긴다.
+    const openMode = e.electorateMode === "OPEN" && e.status !== "DRAFT";
+    const studentId = user.studentId;
+    const entry = studentId
+      ? await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId } } })
       : null;
-    if (!entry || entry.ineligibleAt) {
+    if (!studentId || (!openMode && !entry) || entry?.ineligibleAt) {
       await deny("NOT_ELIGIBLE", true);
-      throw forbidden("이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
+      throw forbidden(openMode ? "학번이 인증된 계정만 참여할 수 있습니다." : "이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
     }
     const now = this.clock.now();
     if (effectiveStatus(e, now) !== "OPEN") {
@@ -57,10 +61,16 @@ export class VotingService {
     const blindSig = await this.prisma.$transaction(async (tx) => {
       // 투표 시작 전 명부 수정과 겹치지 않게 선거 행을 공유 잠금으로 잡는다(발급끼리는 서로 막지 않는다)
       await tx.$queryRaw`SELECT "id" FROM "Election" WHERE "id" = ${electionId} FOR SHARE`;
-      const claimed = await tx.electorateEntry.updateMany({
-        where: { id: entry.id, tokenIssuedAt: null, ineligibleAt: null },
-        data: { tokenIssuedAt: now, userId: user.id },
-      });
+      // 명부 없는 선거는 (선거, 학번) 유일 제약으로 한 사람에게 한 번만 발급한다. 이미 있으면 한 줄도 들어가지 않는다.
+      const claimed = entry
+        ? await tx.electorateEntry.updateMany({
+            where: { id: entry.id, tokenIssuedAt: null, ineligibleAt: null },
+            data: { tokenIssuedAt: now, userId: user.id },
+          })
+        : await tx.electorateEntry.createMany({
+            data: [{ electionId, studentId, name: user.name, source: "LOGIN", userId: user.id, tokenIssuedAt: now }],
+            skipDuplicates: true,
+          });
       if (claimed.count !== 1) return null;
       const key = await tx.issuerKey.findUniqueOrThrow({ where: { electionId } });
       const d = openIssuerSecret(this.config.issuerKek, electionId, key.enc);
@@ -76,7 +86,7 @@ export class VotingService {
     });
     if (blindSig === null) {
       // 발급을 기다리는 사이에 명부에서 빠졌을 수 있다
-      const still = await this.prisma.electorateEntry.findUnique({ where: { id: entry.id }, select: { ineligibleAt: true } });
+      const still = await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId } }, select: { ineligibleAt: true } });
       if (!still || still.ineligibleAt) {
         await deny("NOT_ELIGIBLE", true);
         throw forbidden("이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
@@ -102,12 +112,14 @@ export class VotingService {
     if (!e) throw notFound("선거를 찾을 수 없습니다.");
     const deny = (reason: string) =>
       this.audit.append({ actorId: user.id, action: "openballot.cast.denied", resourceType: "ELECTION", resourceId: electionId, detail: { reason } });
-    const entry = user.studentId
-      ? await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId: user.studentId } } })
+    const openMode = e.electorateMode === "OPEN" && e.status !== "DRAFT";
+    const studentId = user.studentId;
+    const found = studentId
+      ? await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId } } })
       : null;
-    if (!entry || entry.ineligibleAt) {
+    if (!studentId || (!openMode && !found) || found?.ineligibleAt) {
       await deny("NOT_ELIGIBLE");
-      throw forbidden("이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
+      throw forbidden(openMode ? "학번이 인증된 계정만 참여할 수 있습니다." : "이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
     }
     if (e.ballotType !== "OPEN") throw badRequest("비밀투표는 투표함으로 표를 냅니다.", "NOT_OPEN_BALLOT");
     const now = this.clock.now();
@@ -125,6 +137,13 @@ export class VotingService {
         await tx.$queryRaw`SELECT "id" FROM "Election" WHERE "id" = ${electionId} FOR SHARE`;
         const existing = await tx.openBallot.findUnique({ where: { electionId_userId: { electionId, userId: user.id } } });
         if (existing && !revote) return null;
+        // 명부 없는 선거는 처음 표를 낼 때 참여 기록이 생긴다
+        if (!found) {
+          await tx.electorateEntry.createMany({
+            data: [{ electionId, studentId, name: user.name, source: "LOGIN", userId: user.id, tokenIssuedAt: now }], skipDuplicates: true,
+          });
+        }
+        const entry = found ?? (await tx.electorateEntry.findUniqueOrThrow({ where: { electionId_studentId: { electionId, studentId } } }));
         // 제외되지 않았고 다른 계정이 이미 쓴 행이 아닐 때만 표를 받는다
         const claimed = await tx.electorateEntry.updateMany({
           where: { id: entry.id, ineligibleAt: null, OR: [{ userId: null }, { userId: user.id }] },
@@ -169,7 +188,8 @@ export class VotingService {
       const entry = user.studentId
         ? await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId: user.studentId } } })
         : null;
-      if (!entry || entry.ineligibleAt) throw forbidden("선거인만 볼 수 있는 페이지입니다.", "NOT_ELIGIBLE");
+      const anyone = e.electorateMode === "OPEN" && !!user.studentId;
+      if (!anyone && (!entry || entry.ineligibleAt)) throw forbidden("선거인만 볼 수 있는 페이지입니다.", "NOT_ELIGIBLE");
     }
 
     const now = this.clock.now();
@@ -182,11 +202,8 @@ export class VotingService {
         ? snap.computedAt < e.closesAt // 마감 뒤 최종값을 아직 계산하지 않았다
         : e.turnoutRefreshMin === 0 || (e.turnoutRefreshMin > 0 && now.getTime() - snap.computedAt.getTime() >= e.turnoutRefreshMin * 60_000));
     if (stale) {
-      const [electorate, voted] = await Promise.all([
-        this.prisma.electorateEntry.count({ where: { electionId } }),
-        this.prisma.electorateEntry.count({ where: { electionId, tokenIssuedAt: { not: null } } }),
-      ]);
-      const data = { electorate, voted, computedAt: now };
+      const c = await turnoutCounts(this.prisma, e);
+      const data = { electorate: c.electorate, voted: c.issued, invalid: c.invalid, computedAt: now };
       try {
         snap = await this.prisma.turnoutSnapshot.upsert({ where: { electionId }, create: { electionId, ...data }, update: data });
       } catch (err) {
@@ -196,14 +213,17 @@ export class VotingService {
       }
     }
     const s = snap!;
+    // 명부 없는 선거에서 무효로 표시한 참여자는 투표율, 개표 기준, 마일스톤에서 뺀다. 명부 방식에서는 늘 0 이다.
+    const valid = s.voted - s.invalid;
+    const openMode = e.electorateMode === "OPEN";
 
     const extensions = await this.prisma.extension.count({ where: { electionId } });
     // "마감 후에만": 마감 전에는 선거인 수만 알려 준다
     const hidden = e.turnoutRefreshMin < 0 && !closed;
     const small = s.electorate < SMALL_ELECTORATE;
-    const q = hidden ? { quorumPct: quorumOf(e.rules as Rules, s.electorate, 0).quorumPct, quorumMet: null } : quorumOf(e.rules as Rules, s.electorate, s.voted);
+    const q = hidden ? { quorumPct: quorumOf(e.rules as Rules, s.electorate, 0).quorumPct, quorumMet: null } : quorumOf(e.rules as Rules, s.electorate, valid);
     // 마일스톤: 투표율을 감추는 동안에는 도달 여부도 알리지 않고, 인원수를 감추는 선거에서는 남은 사람 수를 알리지 않는다
-    const milestones = milestoneProgress(milestonesOf(e.rules as Rules), s.electorate, s.voted).map((m) => ({
+    const milestones = milestoneProgress(milestonesOf(e.rules as Rules), s.electorate, valid).map((m) => ({
       percent: m.percent, ...(m.label ? { label: m.label } : {}),
       reached: hidden ? null : m.reached,
       ...(small || hidden ? {} : { remaining: m.remaining }),
@@ -211,7 +231,9 @@ export class VotingService {
     return {
       ...(small ? {} : { electorate: s.electorate }),
       ...(small || hidden ? {} : { voted: s.voted }),
-      pct: hidden ? null : pct(s.voted, s.electorate),
+      ...(openMode ? { electorateMode: "OPEN" as const, electorateNote: e.electorateNote } : {}),
+      ...(openMode && !small && !hidden ? { invalid: s.invalid, valid } : {}),
+      pct: hidden ? null : pct(valid, s.electorate),
       quorumPct: q.quorumPct,
       quorumMet: q.quorumMet,
       status,

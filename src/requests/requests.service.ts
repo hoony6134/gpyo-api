@@ -72,6 +72,8 @@ export class RequestsService {
   private blockOf(e: Election, now: Date, user: RequestUser, entry: ElectorateEntry | null, mine: { status: RequestStatus }[]): string | null {
     const w = windowOf(e, now);
     if (w === "NOT_FROZEN") return "ELECTION_NOT_FROZEN";
+    // 명부 없는 선거는 로그인한 사람 모두가 참여하므로 넣어 달라고 신청할 일이 없다
+    if (e.electorateMode === "OPEN") return "ALREADY_ELIGIBLE";
     if (entry) return entry.ineligibleAt ? "MARKED_INELIGIBLE" : "ALREADY_ELIGIBLE";
     if (w === "CLOSED") return "REQUESTS_CLOSED";
     if (!user.studentId) return "STUDENT_ID_REQUIRED";
@@ -121,7 +123,7 @@ export class RequestsService {
     return {
       electionTitle: e.status === "DRAFT" ? null : e.title,
       status: effectiveStatus(e, now),
-      eligible: !!entry && !entry.ineligibleAt,
+      eligible: e.electorateMode === "OPEN" ? e.status !== "DRAFT" && !!user.studentId : !!entry && !entry.ineligibleAt,
       canRequest: blockedBy === null,
       blockedBy,
       deadline: e.closesAt,
@@ -131,11 +133,11 @@ export class RequestsService {
 
   /** 공개하는 숫자. 누가 신청했는지는 들어 있지 않다. */
   async summary(electionId: string): Promise<RequestSummary> {
-    const e = await this.prisma.election.findUnique({ where: { id: electionId }, select: { status: true } });
+    const e = await this.prisma.election.findUnique({ where: { id: electionId }, select: { id: true, status: true, electorateMode: true, electorateTotal: true } });
     if (!e || e.status === "DRAFT") throw notFound("선거를 찾을 수 없습니다.");
     const [groups, electorate] = await Promise.all([
       this.prisma.eligibilityRequest.groupBy({ by: ["status", "kind"], where: { electionId }, _count: { _all: true } }),
-      this.prisma.electorateEntry.count({ where: { electionId } }),
+      e.electorateMode === "OPEN" ? (e.electorateTotal ?? 0) : this.prisma.electorateEntry.count({ where: { electionId } }),
     ]);
     const out: RequestSummary = { approved: 0, rejected: 0, pending: 0, approvedByKind: {}, electorate };
     for (const g of groups) {

@@ -135,6 +135,7 @@ enum MemberSource {
   UPLOAD // csv / xls / xlsx
   MANUAL // UI에서 수동 추가
   APPROVAL // 이의신청 승인
+  LOGIN // 명부 없는 선거에서 로그인한 사람이 투표권을 받으며 생긴 참여 기록
 }
 
 model GroupVersion {
@@ -212,6 +213,12 @@ enum TurnoutVisibility {
   PUBLIC // 로그인 없이 누구나
 }
 
+/// 누가 투표할 수 있는가
+enum ElectorateMode {
+  ROSTER // 선거인 명부에 있는 사람
+  OPEN // 로그인한 모든 사용자. 명부 없이, 투표권을 받을 때 참여 기록이 생긴다
+}
+
 enum VoterListVisibility {
   ADMIN_ONLY
   OBSERVERS
@@ -248,6 +255,12 @@ model Election {
   categoryFilter String? // 예: "G" — 분류 열로 나눠 만든 선거
   frozenAt       DateTime?
   rosterHash     String? // 스냅숏 명부 해시 (공개)
+
+  // 명부 없는 선거(electorateMode = OPEN): 분모는 관리자가 적은 전체 학생 수이고 확정할 때 굳는다
+  electorateMode   ElectorateMode @default(ROSTER)
+  electorateTotal  Int? // 전체 학생 수
+  electorateNote   String? // 그 수의 출처. 공고에 그대로 나간다
+  participantsHash String? // 마감 뒤 굳힌 참여자 목록의 해시 (공개)
 
   // 여기에는 공개 키만 둔다. 발급 서명 비밀키는 IssuerKey 에 암호화해 둔다.
   // 복호화 키는 어디에도 없다: 개표 위원 각자가 자기 기기에서 만든 키의 공개키를 곱한 것이 선거 공개키다 (n-of-n)
@@ -353,9 +366,14 @@ model ElectorateEntry {
   /// 사후에 무자격으로 확인된 경우. 표는 빼지 않고 오차로만 센다 (8.6절)
   ineligibleAt     DateTime?
   ineligibleReason String?
+  /// 명부 없는 선거에서 마감 뒤 무효로 표시한 참여자. 표는 빼지 않고 유효 참여 수에서만 뺀다. 공표 전까지 되돌릴 수 있다
+  invalidAt     DateTime?
+  invalidReason String?
+  invalidById   String?
 
   @@unique([electionId, studentId])
   @@index([electionId, tokenIssuedAt])
+  @@index([electionId, invalidAt])
   @@index([userId])
 }
 
@@ -430,6 +448,7 @@ model TurnoutSnapshot {
   election   Election @relation(fields: [electionId], references: [id])
   electorate Int
   voted      Int
+  invalid    Int      @default(0) // 명부 없는 선거에서 무효로 표시한 참여자 수
   computedAt DateTime
 }
 
