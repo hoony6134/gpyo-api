@@ -354,7 +354,8 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
   });
 
   it("기명투표와 함께: 처음 표를 낼 때 참여 기록이 생기고, 무효로 표시해도 표는 그대로 센다", async () => {
-    const m = await open({ ballotType: "OPEN", rules: { revote: false, quorum: { enabled: true, turnoutPct: 5 } } });
+    // 참여 현황 보기를 꺼 두어도 명부 없는 선거의 참여자는 볼 수 있다: 자격을 확인하는 유일한 길이다.
+    const m = await open({ ballotType: "OPEN", rules: { revote: false, quorum: { enabled: true, turnoutPct: 5 }, voterList: { enabled: false } } });
     const cast = async (n: number, choices: number[]) => {
       const u = await ctx.login(sid(n), `학생${n}`);
       return ctx.call("POST", `${m.E}/open-ballot`, { token: u.token, body: { choices } });

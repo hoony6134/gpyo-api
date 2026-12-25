@@ -389,11 +389,14 @@ const rowOf = (r: { studentId: string; name: string; category: string | null; to
   studentId: r.studentId, name: r.name, category: r.category, done: r.tokenIssuedAt !== null, excluded: r.ineligibleAt !== null,
 });
 
-/** 참여 현황을 볼 수 없는 상태면 그 이유. 투표가 시작된 뒤부터, 명단 추출을 꺼 두지 않은 선거에서만 본다. */
+/**
+ * 참여 현황을 볼 수 없는 상태면 그 이유. 투표가 시작된 뒤부터, 명단 추출을 꺼 두지 않은 선거에서만 본다.
+ * 명부 없는 선거는 참여자를 살펴 무효로 표시하는 것이 자격을 확인하는 유일한 길이라, 꺼 두는 설정을 따르지 않는다.
+ */
 export function participationBlock(e: Election, now: Date): ApiError | null {
   const status = effectiveStatus(e, now);
   if (status === "DRAFT") return conflict("ELECTION_NOT_FROZEN", "아직 선거인 명부가 확정되지 않았습니다.");
-  if ((e.rules as Rules).voterList?.enabled === false) return conflict("VOTER_LIST_DISABLED", "투표자 명단 추출을 꺼 둔 선거입니다.");
+  if (e.electorateMode !== "OPEN" && (e.rules as Rules).voterList?.enabled === false) return conflict("VOTER_LIST_DISABLED", "투표자 명단 추출을 꺼 둔 선거입니다.");
   if (status === "FROZEN") return conflict("VOTER_LIST_NOT_YET", "투표가 시작된 뒤부터 볼 수 있습니다.");
   if (status === "CANCELLED") return conflict("ELECTION_CANCELLED", "취소된 선거입니다.");
   return null;
