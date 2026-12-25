@@ -9,10 +9,8 @@ import { CurrentUser, RequirePerm, type RequestUser } from "../auth/decorators.j
 import { Clock } from "../common/clock.js";
 import { badRequest, conflict, forbidden, notFound } from "../common/errors.js";
 import { isUniqueViolation, PrismaService, type Tx } from "../common/prisma.service.js";
-import { ELECTION_SCOPE_ROLES, isPermission, ROLE_PERMISSIONS } from "./permissions.js";
+import { ELECTION_SCOPE_ROLES, isPermission, ORG_LOCK_KEY, ROLE_PERMISSIONS } from "./permissions.js";
 import { RbacService } from "./rbac.service.js";
-
-export const ORG_LOCK_KEY = 7_496_002; // pg_advisory_xact_lock(키, 사용자 해시): 같은 사람의 단체 만들기를 한 줄로 세운다
 
 export class CreateOrgRequest {
   @ApiPropertyOptional({ example: "house", description: "주소에 쓰는 짧은 이름 (영문 소문자·숫자·-). 보내지 않으면 서버가 정한다" })
@@ -146,7 +144,7 @@ export class AdminController {
           if (!sysadmin) {
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ORG_LOCK_KEY}::int, hashtext(${user.id}))`;
             const { orgQuota } = await tx.user.findUniqueOrThrow({ where: { id: user.id }, select: { orgQuota: true } });
-            if ((await tx.organization.count({ where: { createdById: user.id } })) >= orgQuota) return { limit: orgQuota };
+            if ((await tx.organization.count({ where: { createdById: user.id, personal: false } })) >= orgQuota) return { limit: orgQuota };
           }
           const org = await tx.organization.create({ data: { slug, name, createdById: user.id } });
           const grant = sysadmin ? null : await tx.grant.create({
@@ -177,10 +175,11 @@ export class AdminController {
     }
   }
 
+  /** 단체 목록. 개인 공간은 단체가 아니므로 나오지 않는다. */
   @Get("orgs")
   @ApiOkResponse({ type: [OrgDto] })
   async listOrgs(): Promise<OrgDto[]> {
-    const orgs = await this.prisma.organization.findMany({ orderBy: { createdAt: "asc" } });
+    const orgs = await this.prisma.organization.findMany({ where: { personal: false }, orderBy: { createdAt: "asc" } });
     return orgs.map(orgDto);
   }
 
@@ -333,7 +332,7 @@ export class AdminController {
 
   /**
    * 이 권한 말고 그 선거를 관리할 수 있는 사람의 수: 같은 선거의 다른 선거 관리자, 선거 묶음의 선거 관리자,
-   * 선거를 연 단체의 단체 관리자와 선거 관리자. 회수되지 않았고 만료 전인 것만 센다.
+   * 선거를 연 단체의 단체 관리자와 선거 관리자(개인 공간의 선거에서는 만든 사람). 회수되지 않았고 만료 전인 것만 센다.
    */
   private async otherElectionManagers(db: Tx | PrismaService, grantId: string, electionId: string): Promise<number> {
     const e = await db.election.findUnique({ where: { id: electionId }, select: { orgId: true, eventId: true } });

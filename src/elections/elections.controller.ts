@@ -98,6 +98,16 @@ export class ElectionAdminController {
     return this.elections.create(user, org, body);
   }
 
+  /**
+   * 단체 없이 만들기. 로그인한 사람이면 누구나 되고(단체 만들기와 같다), 명부 없는 선거(electorateMode OPEN)만 받는다: 아니면 400 PERSONAL_OPEN_ONLY.
+   * 만든 사람의 개인 공간에 담긴다. 개인 공간은 처음 만들 때 생기고 단체 수 한도에 들어가지 않는다.
+   */
+  @Post("me/elections")
+  @ApiOkResponse({ type: IdResponse })
+  createPersonal(@CurrentUser() user: RequestUser, @Body() body: CreateElectionRequest): Promise<IdResponse> {
+    return this.elections.createPersonal(user, body);
+  }
+
   @Patch("elections/:id")
   @RequirePerm("election.edit", "ELECTION", "id")
   @ApiOkResponse({ type: IdResponse })

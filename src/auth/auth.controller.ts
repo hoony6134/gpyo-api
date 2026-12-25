@@ -50,7 +50,8 @@ export class GrantDto {
 
 export class MeResponse {
   @ApiProperty({ type: UserDto }) user!: UserDto;
-  @ApiProperty({ type: [GrantDto] }) grants!: GrantDto[];
+  @ApiProperty({ type: [GrantDto], description: "개인 공간에 걸린 권한은 단체의 권한이 아니라서 나오지 않는다" }) grants!: GrantDto[];
+  @ApiProperty({ description: "단체 없이 투표를 만든 적이 있는지(개인 공간이 있는지)" }) personalSpace!: boolean;
 }
 
 export const grantDto = (g: {
@@ -87,7 +88,8 @@ export class AuthController {
   @ApiBearerAuth()
   @ApiOkResponse({ type: MeResponse })
   async me(@CurrentUser() user: RequestUser): Promise<MeResponse> {
-    const grants = await this.rbac.activeGrants(user.id);
-    return { user: { id: user.id, name: user.name, email: user.email, studentId: user.studentId }, grants: grants.map(grantDto) };
+    const [all, space] = await Promise.all([this.rbac.activeGrants(user.id), this.rbac.personalOrgOf(user.id)]);
+    const grants = all.filter((g) => !(space && g.resourceType === "ORGANIZATION" && g.resourceId === space.id));
+    return { user: { id: user.id, name: user.name, email: user.email, studentId: user.studentId }, grants: grants.map(grantDto), personalSpace: !!space };
   }
 }

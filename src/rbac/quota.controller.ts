@@ -7,7 +7,7 @@ import { CurrentUser, RequirePerm, type RequestUser } from "../auth/decorators.j
 import { Clock } from "../common/clock.js";
 import { badRequest, conflict, notFound } from "../common/errors.js";
 import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
-import { ORG_LOCK_KEY } from "./admin.controller.js";
+import { ORG_LOCK_KEY } from "./permissions.js";
 import { RbacService } from "./rbac.service.js";
 
 /** 요청으로 받을 수 있는 가장 큰 한도 */
@@ -97,7 +97,7 @@ export class OrgQuotaController {
   async mine(@CurrentUser() user: RequestUser): Promise<MyQuotaDto> {
     const [me, used, last, unlimited] = await Promise.all([
       this.prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { orgQuota: true } }),
-      this.prisma.organization.count({ where: { createdById: user.id } }),
+      this.prisma.organization.count({ where: { createdById: user.id, personal: false } }),
       this.prisma.orgQuotaRequest.findFirst({ where: { userId: user.id }, orderBy: { createdAt: "desc" } }),
       this.unlimited(user.id),
     ]);
@@ -142,7 +142,7 @@ export class OrgQuotaController {
     const ids = [...new Set(rows.map((r) => r.userId))];
     const [users, counts] = await Promise.all([
       this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, studentId: true, orgQuota: true } }),
-      this.prisma.organization.groupBy({ by: ["createdById"], where: { createdById: { in: ids } }, _count: { _all: true } }),
+      this.prisma.organization.groupBy({ by: ["createdById"], where: { createdById: { in: ids }, personal: false }, _count: { _all: true } }),
     ]);
     const used = new Map(counts.map((c) => [c.createdById, c._count._all]));
     const byId = new Map(users.map((u) => [u.id, u]));

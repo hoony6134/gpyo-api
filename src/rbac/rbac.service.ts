@@ -21,11 +21,19 @@ export class RbacService {
     private readonly audit: AuditService,
   ) {}
 
-  /** 조직을 id 또는 slug 로 찾는다. */
+  /**
+   * 조직을 id 또는 slug 로 찾는다. 개인 공간은 단체가 아니므로 없는 것으로 답한다:
+   * 단체를 가리키는 경로(이름 바꾸기, 확인 표시, 명단, 단체 범위의 권한 부여)는 모두 여기를 지난다.
+   */
   async findOrg(idOrSlug: string) {
-    const org = await this.prisma.organization.findFirst({ where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] } });
+    const org = await this.prisma.organization.findFirst({ where: { personal: false, OR: [{ id: idOrSlug }, { slug: idOrSlug }] } });
     if (!org) throw notFound("조직을 찾을 수 없습니다.");
     return org;
+  }
+
+  /** 이 사람의 개인 공간. 단체 없이 투표를 만든 적이 없으면 null. */
+  personalOrgOf(userId: string) {
+    return this.prisma.organization.findUnique({ where: { personalOwnerId: userId }, select: { id: true } });
   }
 
   /**

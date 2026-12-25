@@ -34,6 +34,7 @@ model User {
   trusteeOf        Trustee[]
   keyVault         KeyVault?
   openBallots      OpenBallot[]
+  personalOrg      Organization?
 
   @@index([studentId])
 }
@@ -48,6 +49,12 @@ model Organization {
   createdById String? // 만든 사람. 한 사람이 만들 수 있는 단체 수를 셀 때 쓴다
   verifiedAt  DateTime? // 시스템 관리자가 "확인된 단체"로 표시한 시각
   verifiedById String?
+
+  /// 개인 공간: 단체 없이 만드는 투표(명부 없는 선거만)를 담는 자리. 사람마다 하나이고 단체로 세지도 보여 주지도 않는다.
+  /// personal 이면 personalOwnerId 가 꼭 있고 verifiedAt 은 늘 비어 있다(DB 의 CHECK 로도 막는다)
+  personal        Boolean @default(false)
+  personalOwnerId String? @unique
+  personalOwner   User?   @relation(fields: [personalOwnerId], references: [id], onDelete: Restrict)
 
   groups    Group[]
   events    ElectionEvent[]

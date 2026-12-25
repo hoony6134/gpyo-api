@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { Injectable } from "@nestjs/common";
 import { type Election, type ElectionVisibility, Prisma } from "@prisma/client";
 import { electionKey, type ElectionJson, keyMode, ristretto, scheme, token as blindToken, trusteeCtx } from "gpyo-crypto";
@@ -8,11 +9,11 @@ import { Clock } from "../common/clock.js";
 import { AppConfig } from "../common/config.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../common/errors.js";
 import { isForeignKeyViolation, PrismaService, type Tx } from "../common/prisma.service.js";
-import { ELECTION_MANAGE_PERMISSIONS } from "../rbac/permissions.js";
+import { ELECTION_MANAGE_PERMISSIONS, ORG_LOCK_KEY } from "../rbac/permissions.js";
 import { grantAllows, RbacService } from "../rbac/rbac.service.js";
 import { contentHash } from "../rosters/roster-parser.js";
 import type {
-  ClosingDto, ClosingResponse, ContestInput, CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, KeyModeDto, PatchElectionRequest, TrusteeKeyRequest,
+  ClosingDto, ClosingResponse, ContestInput, CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, ElectionOrgDto, KeyModeDto, PatchElectionRequest, TrusteeKeyRequest,
 } from "./dto.js";
 import { sealIssuerSecret } from "./issuer-key.js";
 import { keygenOf, keygenPublicKey, keygenStatus, MAX_TRUSTEES, MIN_THRESHOLD, orderedKeygen } from "./keygen.js";
@@ -52,6 +53,14 @@ export const extensionDto = (x: { round: number; startsAt: Date; endsAt: Date; r
   round: x.round, previousClosesAt: x.startsAt, closesAt: x.endsAt, reason: x.reason, decidedAt: x.createdAt,
 });
 
+/** 선거를 연 곳. 단체 없이 만든 투표에서는 단체 이름 대신 만든 사람의 이름을 준다. */
+const ORG_SELECT = { select: { name: true, verifiedAt: true, personal: true, personalOwner: { select: { name: true } } } } as const;
+const orgOf = (o: { name: string; verifiedAt: Date | null; personal: boolean; personalOwner: { name: string } | null }): ElectionOrgDto => ({
+  name: o.personal ? (o.personalOwner?.name ?? "") : o.name, verified: !o.personal && o.verifiedAt !== null, personal: o.personal,
+});
+
+const personalOpenOnly = () =>
+  badRequest("단체 없이 만드는 투표는 로그인한 모든 사용자가 참여하는 방식만 됩니다. 선거인 명부로 하려면 단체를 골라 주세요.", "PERSONAL_OPEN_ONLY");
 const notDraft = () => conflict("ELECTION_NOT_DRAFT", "확정된 선거는 바꿀 수 없습니다.");
 /** 명단을 확인한 뒤 저장하기 전에 그 명단이 삭제된 경우. 지워진 명단을 가리키는 선거는 만들어지지 않는다. */
 const rosterGone = (e: unknown): never => {
@@ -159,6 +168,50 @@ export class ElectionsService {
 
   async create(user: RequestUser, orgRef: string, body: CreateElectionRequest) {
     const org = await this.rbac.findOrg(orgRef);
+    const data = await this.draftOf(user, org.id, body);
+    return this.prisma.$transaction((tx) => this.insertDraft(tx, user, org.id, data)).catch(rosterGone);
+  }
+
+  /**
+   * 단체 없이 만들기: 만든 사람의 개인 공간에 담는다. 명부는 단체가 관리하므로 명부 없는 선거만 된다.
+   * 개인 공간과 선거는 한 트랜잭션에서 생긴다. 초안이 잘못됐으면 개인 공간도 생기지 않는다.
+   */
+  async createPersonal(user: RequestUser, body: CreateElectionRequest) {
+    if (body.electorateMode !== "OPEN") throw personalOpenOnly();
+    const data = await this.draftOf(user, null, body);
+    return this.prisma.$transaction(async (tx) => this.insertDraft(tx, user, await this.personalOrg(tx, user), data));
+  }
+
+  /**
+   * 내 개인 공간을 찾고, 없으면 만든다. 같은 사람의 요청은 단체 만들기와 같은 잠금으로 한 줄로 세워 둘이 생기지 않게 한다.
+   * 개인 공간에서는 그 사람이 단체 관리자와 같은 권한을 갖는다. 본인의 투표이므로 시스템 관리자에게도 준다(단체를 만들 때는 주지 않는다).
+   */
+  private async personalOrg(tx: Tx, user: RequestUser): Promise<string> {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ORG_LOCK_KEY}::int, hashtext(${user.id}))`;
+    let org = await tx.organization.findUnique({ where: { personalOwnerId: user.id }, select: { id: true } });
+    if (!org) {
+      org = await tx.organization.create({
+        data: { slug: `personal-${randomBytes(8).toString("hex")}`, name: "개인 공간", createdById: user.id, personal: true, personalOwnerId: user.id },
+        select: { id: true },
+      });
+      await this.audit.append({ actorId: user.id, action: "personal.create", resourceType: "ORGANIZATION", resourceId: org.id }, tx);
+    }
+    const scope = { userId: user.id, role: "ORG_ADMIN" as const, resourceType: "ORGANIZATION" as const, resourceId: org.id };
+    const has = await tx.grant.findFirst({
+      where: { ...scope, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: this.clock.now() } }] }, select: { id: true },
+    });
+    if (!has) {
+      const grant = await tx.grant.create({ data: { ...scope, note: "personal.create", grantedById: user.id } });
+      await this.audit.append({
+        actorId: user.id, action: "grant.create", resourceType: "ORGANIZATION", resourceId: org.id,
+        detail: { grantId: grant.id, userId: user.id, role: grant.role, permission: null, expiresAt: null, reason: "personal.create" },
+      }, tx);
+    }
+    return org.id;
+  }
+
+  /** 초안 본문을 검사해 저장할 값으로 바꾼다. orgId 는 명단이 그 단체의 것인지 볼 때 쓴다(개인 공간에는 명단이 없어 null). */
+  private async draftOf(user: RequestUser, orgId: string | null, body: CreateElectionRequest) {
     const rules = this.rulesOf(body.rules as Record<string, unknown>);
     const opensAt = new Date(body.opensAt);
     const closesAt = new Date(body.closesAt);
@@ -168,35 +221,37 @@ export class ElectionsService {
     const openMode = body.electorateMode === "OPEN";
     const groupVersionId = openMode ? null : body.groupVersionId ?? null;
     if (!openMode) {
+      if (orgId === null) throw personalOpenOnly();
       if (!groupVersionId) throw badRequest("선거인 명부로 쓸 명단을 골라 주세요.", "VALIDATION_FAILED");
-      await this.checkGroupVersion(user.id, org.id, groupVersionId);
+      await this.checkGroupVersion(user.id, orgId, groupVersionId);
     }
     const contests = this.contestRows(body.contests);
     const key = this.keyModeOf(body.ballotType, body.keyMode ?? "ALL", body.keyThreshold ?? null);
-    return this.prisma.$transaction(async (tx) => {
-      const e = await tx.election.create({
-        data: {
-          orgId: org.id, title: body.title, opensAt, closesAt, rules, ...key,
-          groupVersionId, categoryFilter: openMode ? null : body.categoryFilter || null,
-          electorateMode: openMode ? "OPEN" : "ROSTER",
-          electorateTotal: body.electorateTotal ?? null, electorateNote: body.electorateNote?.trim() || null,
-          turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin, ballotType: body.ballotType,
-          visibility: body.visibility ?? "PUBLIC",
-          ...(approvalRules ? { approvalRules } : {}),
-          createdById: user.id, contests: { create: contests },
-        },
-      });
-      await this.audit.append({ actorId: user.id, action: "election.create", resourceType: "ELECTION", resourceId: e.id, detail: { orgId: org.id } }, tx);
-      return { id: e.id, status: e.status as string };
-    }).catch(rosterGone);
+    return {
+      title: body.title, opensAt, closesAt, rules, ...key,
+      groupVersionId, categoryFilter: openMode ? null : body.categoryFilter || null,
+      electorateMode: openMode ? "OPEN" : "ROSTER",
+      electorateTotal: body.electorateTotal ?? null, electorateNote: body.electorateNote?.trim() || null,
+      turnoutVisibility: body.turnoutVisibility, turnoutRefreshMin: body.turnoutRefreshMin, ballotType: body.ballotType,
+      visibility: body.visibility ?? "PUBLIC",
+      ...(approvalRules ? { approvalRules } : {}),
+      createdById: user.id, contests: { create: contests },
+    } satisfies Omit<Prisma.ElectionUncheckedCreateInput, "orgId">;
+  }
+
+  private async insertDraft(tx: Tx, user: RequestUser, orgId: string, data: Omit<Prisma.ElectionUncheckedCreateInput, "orgId">) {
+    const e = await tx.election.create({ data: { ...data, orgId } });
+    await this.audit.append({ actorId: user.id, action: "election.create", resourceType: "ELECTION", resourceId: e.id, detail: { orgId } }, tx);
+    return { id: e.id, status: e.status as string };
   }
 
   async patch(user: RequestUser, id: string, body: PatchElectionRequest) {
     const approvalRules = this.approvalRulesOf(body.approvalRules);
     const rules = body.rules ? this.rulesOf(body.rules as Record<string, unknown>) : undefined;
     const contests = body.contests ? this.contestRows(body.contests) : null;
-    const current = await this.prisma.election.findUnique({ where: { id }, select: { orgId: true } });
+    const current = await this.prisma.election.findUnique({ where: { id }, select: { orgId: true, org: { select: { personal: true } } } });
     if (!current) throw notFound("선거를 찾을 수 없습니다.");
+    if (current.org.personal && body.electorateMode === "ROSTER") throw personalOpenOnly();
     if (body.groupVersionId && body.electorateMode !== "OPEN") await this.checkGroupVersion(user.id, current.orgId, body.groupVersionId);
     return this.prisma.$transaction(async (tx) => {
       const e = await this.lock(tx, id);
@@ -530,7 +585,7 @@ export class ElectionsService {
       else if (g.resourceType === "ELECTION" && g.resourceId) managed.elections.add(g.resourceId);
     }
     // 명부 없는 선거는 로그인한 사람 모두가 참여한다. 누구나 단체를 만들 수 있으므로, 확인된 단체의 선거만 목록에 저절로 나온다.
-    // 확인되지 않은 단체의 선거는 주소로 들어가면 참여할 수 있고, 한 번 참여하면 위의 조건으로 목록에 나온다.
+    // 확인되지 않은 단체의 선거와 개인이 만든 투표는 주소로 들어가면 참여할 수 있고, 한 번 참여하면 위의 조건으로 목록에 나온다.
     if (user.studentId) or.push({ electorateMode: "OPEN", status: { not: "DRAFT" }, org: { verifiedAt: { not: null } } });
     if (managesAll) or.push({});
     if (managed.orgs.size) or.push({ orgId: { in: [...managed.orgs] } });
@@ -542,12 +597,12 @@ export class ElectionsService {
       include: {
         electorate: { where: { studentId: user.studentId ?? "", ineligibleAt: null }, select: { tokenIssuedAt: true } },
         trustees: { where: { userId: user.id }, select: { id: true } },
-        org: { select: { name: true, verifiedAt: true } },
+        org: ORG_SELECT,
       },
     });
     return elections.map((e) => ({
       id: e.id, title: e.title, status: effectiveStatus(e, now), opensAt: e.opensAt, closesAt: e.closesAt, ballotType: e.ballotType,
-      org: { name: e.org.name, verified: e.org.verifiedAt !== null },
+      org: orgOf(e.org),
       eligible: e.electorate.length > 0 || (e.electorateMode === "OPEN" && e.status !== "DRAFT" && !!user.studentId),
       electorateMode: e.electorateMode, tokenIssuedAt: e.electorate[0]?.tokenIssuedAt ?? null,
       trustee: e.trustees.length > 0,
@@ -560,7 +615,7 @@ export class ElectionsService {
       where: { id },
       include: {
         contests: { orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } },
-        org: { select: { name: true, verifiedAt: true } },
+        org: ORG_SELECT,
         extensions: { orderBy: { round: "asc" } },
       },
     });
@@ -581,7 +636,7 @@ export class ElectionsService {
     return {
       id: e.id, title: e.title, election: electionJsonOf(e), status: effectiveStatus(e, this.clock.now()),
       keyMode: key.keyMode, publicKey: key.publicKey, closing,
-      org: { name: e.org.name, verified: e.org.verifiedAt !== null },
+      org: orgOf(e.org),
       // 선택지의 순서는 ElectionJson.contests[].options 와 같다. 참고 자료는 여기에만 있고 선거 정의에는 들어가지 않는다.
       contests: e.contests.map((c) => ({
         title: c.title, type: c.type, ...(c.type === "RANKED" ? { ranked: c.ranked } : {}),
@@ -664,6 +719,7 @@ export class ElectionsService {
     const e = await this.prisma.election.findUnique({
       where: { id },
       include: {
+        org: ORG_SELECT,
         contests: { orderBy: { order: "asc" }, include: { options: { orderBy: { order: "asc" } } } },
         trustees: { orderBy: { index: "asc" }, include: { user: { select: { name: true } } } },
         extensions: { orderBy: { round: "asc" } },
@@ -686,7 +742,7 @@ export class ElectionsService {
     const [key, closing] = await Promise.all([this.keyInfo(e), this.closingOf(e)]);
     return {
       keyMode: key.keyMode, publicKey: key.publicKey, keygen: key.keygen, decryptionsRequired: key.required, closing,
-      id: e.id, orgId: e.orgId, title: e.title, status: effectiveStatus(e, this.clock.now()), opensAt: e.opensAt, closesAt: e.closesAt,
+      id: e.id, orgId: e.orgId, org: orgOf(e.org), title: e.title, status: effectiveStatus(e, this.clock.now()), opensAt: e.opensAt, closesAt: e.closesAt,
       contests: e.contests.map((c) => ({
         title: c.title, type: c.type, winRule: c.winRule, ...(c.type === "RANKED" ? { ranked: c.ranked } : {}),
         options: c.options.map((o) => ({ label: o.label, number: o.number, detail: o.detail })),

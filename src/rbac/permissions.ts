@@ -60,3 +60,6 @@ export const ELECTION_MANAGE_PERMISSIONS: readonly Permission[] = [
 
 /** 선거 하나에 걸어 줄 수 있는 역할. 조직·명단·시스템을 다루는 역할은 선거 범위에 주지 않는다. */
 export const ELECTION_SCOPE_ROLES: readonly Role[] = ["ELECTION_ADMIN", "ELIGIBILITY_REVIEWER", "OBSERVER", "AUDITOR"];
+
+/** pg_advisory_xact_lock(키, 사용자 해시): 같은 사람의 단체 만들기(개인 공간 포함)와 한도 요청을 한 줄로 세운다 */
+export const ORG_LOCK_KEY = 7_496_002;

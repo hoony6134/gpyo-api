@@ -266,14 +266,15 @@ export class TokenResponse {
 }
 
 export class ElectionOrgDto {
-  @ApiProperty() name!: string;
-  @ApiProperty({ description: "시스템 관리자가 확인한 단체인지" }) verified!: boolean;
+  @ApiProperty({ description: "단체 이름. personal 이면 투표를 만든 사람의 이름" }) name!: string;
+  @ApiProperty({ description: "시스템 관리자가 확인한 단체인지. personal 이면 늘 false" }) verified!: boolean;
+  @ApiProperty({ description: "단체 없이 개인이 만든 투표인지" }) personal!: boolean;
 }
 
 export class ElectionListItem {
   @ApiProperty() id!: string;
   @ApiProperty() title!: string;
-  @ApiProperty({ type: ElectionOrgDto, description: "선거를 연 단체" }) org!: ElectionOrgDto;
+  @ApiProperty({ type: ElectionOrgDto, description: "선거를 연 단체. 단체 없이 만든 투표면 만든 사람" }) org!: ElectionOrgDto;
   @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED", "CLOSED_UNOPENED", "CANCELLED", "INVALIDATED"] }) status!: string;
   @ApiProperty({ format: "date-time" }) opensAt!: Date;
   @ApiProperty({ format: "date-time" }) closesAt!: Date;
@@ -399,7 +400,7 @@ export class ExtensionDto {
 export class ElectionDetail {
   @ApiProperty() id!: string;
   @ApiProperty() title!: string;
-  @ApiProperty({ type: ElectionOrgDto, description: "선거를 연 단체" }) org!: ElectionOrgDto;
+  @ApiProperty({ type: ElectionOrgDto, description: "선거를 연 단체. 단체 없이 만든 투표면 만든 사람" }) org!: ElectionOrgDto;
   @ApiProperty({ type: Object, nullable: true, description: "gpyo-crypto 의 ElectionJson. 확정 전에는 null" }) election!: unknown;
   @ApiProperty({ type: [VoterContestDto], description: "문항과 선택지, 선택지별 참고 자료. 초안에서도 온다" }) contests!: VoterContestDto[];
   @ApiProperty({ enum: ["DRAFT", "FROZEN", "OPEN", "CLOSED", "TALLIED", "PUBLISHED", "CLOSED_UNOPENED", "CANCELLED", "INVALIDATED"] }) status!: string;
@@ -466,7 +467,8 @@ export class TrusteeStatusDto {
 
 export class ElectionAdminView {
   @ApiProperty() id!: string;
-  @ApiProperty() orgId!: string;
+  @ApiProperty({ description: "선거를 연 단체의 id. org.personal 이면 단체가 아니라서 /orgs 의 어떤 경로에도 쓸 수 없다" }) orgId!: string;
+  @ApiProperty({ type: ElectionOrgDto, description: "선거를 연 단체. 단체 없이 만든 투표면 만든 사람" }) org!: ElectionOrgDto;
   @ApiProperty() title!: string;
   @ApiProperty() status!: string;
   @ApiProperty({ format: "date-time" }) opensAt!: Date;

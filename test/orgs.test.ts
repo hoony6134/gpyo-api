@@ -167,13 +167,13 @@ describe("단체 만들기와 확인된 단체", () => {
     await freeze(ctx, org, d);
     const voter = await ctx.login(sid(1));
     const item = (await ctx.call("GET", "/elections", { token: voter.token })).body.find((e: { id: string }) => e.id === d.electionId);
-    assert.deepEqual(item.org, { name: "하우스연합회", verified: false });
-    assert.deepEqual((await ctx.call("GET", `/elections/${d.electionId}`, { token: voter.token })).body.org, { name: "하우스연합회", verified: false });
+    assert.deepEqual(item.org, { name: "하우스연합회", verified: false, personal: false });
+    assert.deepEqual((await ctx.call("GET", `/elections/${d.electionId}`, { token: voter.token })).body.org, { name: "하우스연합회", verified: false, personal: false });
 
     assert.equal((await ctx.call("POST", `/orgs/${org.orgId}/verify`, { token: org.admin.token })).status, 200);
     const after = (await ctx.call("GET", "/elections", { token: voter.token })).body.find((e: { id: string }) => e.id === d.electionId);
-    assert.deepEqual(after.org, { name: "하우스연합회", verified: true });
-    assert.deepEqual((await ctx.call("GET", `/elections/${d.electionId}`, { token: voter.token })).body.org, { name: "하우스연합회", verified: true });
+    assert.deepEqual(after.org, { name: "하우스연합회", verified: true, personal: false });
+    assert.deepEqual((await ctx.call("GET", `/elections/${d.electionId}`, { token: voter.token })).body.org, { name: "하우스연합회", verified: true, personal: false });
   });
 
   it("권한 목록에는 받은 사람의 이름과 학번이 함께 온다", async () => {
