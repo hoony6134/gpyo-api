@@ -92,7 +92,7 @@ export function testEnv(extra: Record<string, string> = {}): Record<string, stri
   return {
     DATABASE_URL,
     AUTH_MODE: "dev",
-    SESSION_SECRET: "test-session-secret-0123456789abcdef",
+    SESSION_SECRET: randomBytes(32).toString("hex"),
     SESSION_TTL_MIN: "5256000",
     ISSUER_KEK: randomBytes(32).toString("hex"),
     BOX_URL: "http://127.0.0.1:9",

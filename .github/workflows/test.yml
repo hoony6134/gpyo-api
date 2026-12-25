@@ -7,7 +7,7 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_PASSWORD: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: gpyo_api_test
         ports: ["5432:5432"]
         options: >-
@@ -16,7 +16,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/gpyo_api_test
+      DATABASE_URL: postgresql://postgres@localhost:5432/gpyo_api_test
     steps:
       # gpyo-crypto 는 아직 npm 에 올리지 않아 file:../gpyo-crypto 로 쓴다. 두 저장소를 나란히 내려받는다.
       # (gpyo-crypto 가 비공개인 동안에는 읽기 권한이 있는 토큰을 CRYPTO_REPO_TOKEN 시크릿에 넣는다.)
