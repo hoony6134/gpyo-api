@@ -81,7 +81,30 @@ describe("단체 만들기와 확인된 단체", () => {
     assert.deepEqual(denied[0].detail, { reason: "LIMIT", limit: 10 });
 
     const me = await ctx.call("GET", "/me", { token: u.token });
-    assert.equal((await ctx.call("DELETE", `/grants/${me.body.grants[0].id}`, { token: u.token })).status, 204);
+    const mine = me.body.grants[0];
+    // 혼자 관리하는 단체의 권한은 내려놓을 수 없다.
+    const last = await ctx.call("DELETE", `/grants/${mine.id}`, { token: u.token });
+    assert.equal(last.status, 409);
+    assert.equal(last.body.code, "LAST_ORG_ADMIN");
+    // 다른 관리자를 세운 뒤에는 내려놓을 수 있다. 둘이 동시에 서로를 회수해도 한 명은 남는다.
+    const heir = await ctx.login(sid(28));
+    const given = await ctx.call("POST", "/grants", {
+      token: u.token, body: { userId: heir.id, role: "ORG_ADMIN", resourceType: "ORGANIZATION", resourceId: mine.resourceId },
+    });
+    assert.equal(given.status, 201);
+    const both = await Promise.all([
+      ctx.call("DELETE", `/grants/${mine.id}`, { token: u.token }),
+      ctx.call("DELETE", `/grants/${given.body.id}`, { token: u.token }),
+    ]);
+    assert.deepEqual(both.map((r) => r.status).sort(), [204, 409]);
+    if (both[0].status === 409) {
+      assert.equal((await ctx.call("DELETE", `/grants/${mine.id}`, { token: u.token })).status, 409);
+      const again = await ctx.call("POST", "/grants", {
+        token: u.token, body: { userId: heir.id, role: "ORG_ADMIN", resourceType: "ORGANIZATION", resourceId: mine.resourceId },
+      });
+      assert.equal(again.status, 201);
+      assert.equal((await ctx.call("DELETE", `/grants/${mine.id}`, { token: u.token })).status, 204);
+    }
     assert.equal((await ctx.call("POST", "/orgs", { token: u.token, body: { name: "열한 번째" } })).status, 403);
   });
 

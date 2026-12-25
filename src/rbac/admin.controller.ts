@@ -321,6 +321,21 @@ export class AdminController {
     if (!g || g.revokedAt) throw notFound("권한 부여를 찾을 수 없습니다.");
     await this.rbac.require(user.id, "grant.manage", { type: g.resourceType, id: g.resourceId });
     await this.prisma.$transaction(async (tx) => {
+      // 단체의 마지막 관리자는 회수할 수 없다. 관리자가 없는 단체는 누구도 관리할 수 없게 되기 때문이다.
+      if (g.role === "ORG_ADMIN" && g.resourceType === "ORGANIZATION") {
+        // 두 관리자가 동시에 서로를 회수해 둘 다 사라지는 일을 막으려고 단체별로 한 줄로 세운다.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"gpyo/org-admins/" + g.resourceId}))`;
+        const now = this.clock.now();
+        const others = await tx.grant.count({
+          where: {
+            id: { not: g.id }, role: "ORG_ADMIN", resourceType: "ORGANIZATION", resourceId: g.resourceId,
+            revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+          },
+        });
+        if (others === 0) {
+          throw conflict("LAST_ORG_ADMIN", "단체의 마지막 관리자는 회수할 수 없습니다. 다른 관리자를 먼저 지정해 주세요.");
+        }
+      }
       await tx.grant.update({ where: { id }, data: { revokedAt: this.clock.now() } });
       await this.audit.append({
         actorId: user.id, action: "grant.revoke", resourceType: g.resourceType, resourceId: g.resourceId,
