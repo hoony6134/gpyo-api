@@ -1,0 +1,50 @@
+import type { Role } from "@prisma/client";
+
+/** 가장 작은 행위 단위 (DESIGN 7.2) */
+export const PERMISSIONS = [
+  "org.create",
+  "election.create",
+  "election.edit",
+  "election.freeze",
+  "election.close",
+  "electorate.view",
+  "electorate.upload",
+  "group.manage",
+  "group.use",
+  "tally.run",
+  "result.publish",
+  "turnout.view_aggregate",
+  "audit.view",
+  "grant.manage",
+] as const;
+export type Permission = (typeof PERMISSIONS)[number];
+
+export const isPermission = (s: string): s is Permission => (PERMISSIONS as readonly string[]).includes(s);
+
+/**
+ * 기본 역할 → 권한 (DESIGN 7.3).
+ * SYSTEM_ADMIN 에는 명부·선거 권한이 없다: 조직을 만들고 권한을 주는 일만 한다.
+ * TRUSTEE 는 권한 묶음이 아니라 선거의 Trustee 행으로 판정한다.
+ */
+export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
+  SYSTEM_ADMIN: ["org.create", "grant.manage", "audit.view"],
+  ORG_ADMIN: [
+    "election.create", "election.edit", "election.freeze", "election.close",
+    "electorate.view", "electorate.upload", "group.manage", "group.use",
+    "tally.run", "result.publish", "turnout.view_aggregate", "audit.view", "grant.manage",
+  ],
+  ELECTION_ADMIN: [
+    "election.edit", "election.freeze", "election.close", "group.use",
+    "tally.run", "result.publish", "turnout.view_aggregate", "audit.view",
+  ],
+  ROSTER_MANAGER: ["electorate.view", "electorate.upload", "group.manage", "group.use"],
+  ELIGIBILITY_REVIEWER: ["electorate.view"],
+  TRUSTEE: [],
+  OBSERVER: ["turnout.view_aggregate", "audit.view"],
+  AUDITOR: ["turnout.view_aggregate", "audit.view", "electorate.view"],
+};
+
+/** 선거를 관리하는 사람에게만 있는 권한. 선거 목록·상세를 볼 수 있는지 판단할 때 쓴다. */
+export const ELECTION_MANAGE_PERMISSIONS: readonly Permission[] = [
+  "election.edit", "election.freeze", "election.close", "tally.run", "result.publish", "turnout.view_aggregate",
+];
