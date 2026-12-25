@@ -45,6 +45,12 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
     assert.equal(admin.body.title, "제16대 G하우스장 선거 (수정)");
     assert.deepEqual(admin.body.contests.map((c: { options: unknown[] }) => c.options.length), [3, 2]);
     assert.equal(admin.body.electorate, null);
+    // 확정 전에는 투표함에 선거가 없다: 표 수는 null, 복호화는 아무도 내지 않았다
+    assert.equal(admin.body.ballots, null);
+    assert.deepEqual(
+      admin.body.trustees.map((x: { index: number; userId: string; name: string; keySubmitted: boolean; decryptionSubmitted: boolean }) => x),
+      d.trustees.map((x, index) => ({ index, userId: x.id, name: `위원${index}`, keySubmitted: false, decryptionSubmitted: false })),
+    );
   });
 
   it("개표 위원의 키: 증명이 맞아야 받고, 전원이 내야 확정된다", async () => {
@@ -253,10 +259,11 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
     cast.forEach((c, i) => ctx.box.cast(d.electionId, c.token, c.signature, choices[i]));
     const admin = await ctx.call("GET", `${E()}/admin`, { token: org.orgAdmin.token });
     assert.deepEqual(
-      { status: admin.body.status, electorate: admin.body.electorate, issued: admin.body.issued, boxBallots: admin.body.boxBallots },
-      { status: "OPEN", electorate: 8, issued: 5, boxBallots: 4 },
+      { status: admin.body.status, electorate: admin.body.electorate, issued: admin.body.issued, boxBallots: admin.body.boxBallots, ballots: admin.body.ballots },
+      { status: "OPEN", electorate: 8, issued: 5, boxBallots: 4, ballots: 4 },
     );
     assert.deepEqual(admin.body.trustees.map((t: { keySubmitted: boolean }) => t.keySubmitted), [true, true]);
+    assert.deepEqual(admin.body.trustees.map((t: { decryptionSubmitted: boolean }) => t.decryptionSubmitted), [false, false]);
   });
 
   it("투표 중에는 개표할 수 없고, 조기 종료는 권한과 규칙이 있어야 한다", async () => {
@@ -286,7 +293,15 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
     assert.equal(notReady.status, 409);
     assert.equal(notReady.body.code, "TALLY_NOT_READY");
 
+    // 진행 현황은 어느 위원이 부분 복호화를 냈는지 투표함에서 읽어 보여 준다
+    const decrypted = async () =>
+      (await ctx.call("GET", `${E()}/admin`, { token: t })).body.trustees.map((x: { decryptionSubmitted: boolean }) => x.decryptionSubmitted);
+    ctx.box.submitDecryption(d.electionId, 1);
+    assert.deepEqual(await decrypted(), [false, true]);
+
     ctx.box.decrypt(d.electionId, d.trustees.map((x) => x.x!));
+    assert.deepEqual(await decrypted(), [true, true]);
+    assert.equal((await ctx.call("GET", `${E()}/admin`, { token: t })).body.boxStatus, "TALLIED");
     const good = structuredClone(ctx.box.boards.get(d.electionId)!);
     assert.deepEqual(verifyBoard(good), [[2, 1, 1], [3, 1]]);
 
@@ -485,7 +500,7 @@ describe("투표함 호출 서명 (HttpBoxClient)", () => {
         seen.push({ method: req.method!, url: req.url!, sig: String(req.headers["x-gpyo-signature"] ?? ""), raw: Buffer.concat(chunks) });
         res.setHeader("content-type", "application/json");
         if (req.url!.endsWith("/board")) res.end(JSON.stringify({ format: "gpyo-board/v1" }));
-        else if (req.method === "GET") res.end(JSON.stringify({ status: "OPEN", head: { count: 3, chainHash: "ab" } }));
+        else if (req.method === "GET") res.end(JSON.stringify({ status: "OPEN", head: { count: 3, chainHash: "ab" }, decryptions: { submitted: [1], required: 2 } }));
         else res.end("{}");
       });
     });
@@ -495,7 +510,7 @@ describe("투표함 호출 서명 (HttpBoxClient)", () => {
       const client = new HttpBoxClient(config);
       const election = { id: "e1", title: "한글 제목", contests: [], issuerKey: { n: "1", e: "3" }, trustees: [], allowRevote: false };
       await client.registerElection("e1", { election, opensAt: "2027-01-01T00:00:00.000Z", closesAt: "2027-01-02T00:00:00.000Z" });
-      assert.deepEqual(await client.getHead("e1"), { status: "OPEN", count: 3, chainHash: "ab" });
+      assert.deepEqual(await client.getHead("e1"), { status: "OPEN", count: 3, chainHash: "ab", decryptions: { submitted: [1], required: 2 } });
       await client.getBoard("e1");
 
       const put = seen[0];

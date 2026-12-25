@@ -39,6 +39,8 @@ export class FakeClock extends Clock {
 export class FakeBox extends BoxClient {
   readonly registered = new Map<string, BoxRegistration>();
   readonly boards = new Map<string, BoardJson>();
+  /** 부분 복호화를 낸 위원 번호 */
+  readonly decrypted = new Map<string, Set<number>>();
   failNextRegister = false;
 
   async registerElection(id: string, body: BoxRegistration): Promise<void> {
@@ -52,7 +54,10 @@ export class FakeBox extends BoxClient {
   async getHead(id: string): Promise<BoxHead | null> {
     const b = this.boards.get(id);
     if (!b) return null;
-    return { status: b.tally ? "TALLIED" : "OPEN", count: b.entries.length, chainHash: b.entries.at(-1)?.chainHash ?? genesis(id) };
+    return {
+      status: b.tally ? "TALLIED" : "OPEN", count: b.entries.length, chainHash: b.entries.at(-1)?.chainHash ?? genesis(id),
+      decryptions: { submitted: [...(this.decrypted.get(id) ?? [])].sort((x, y) => x - y), required: b.election.trustees.length },
+    };
   }
   async getBoard(id: string): Promise<BoardJson> {
     const b = this.boards.get(id);
@@ -67,10 +72,15 @@ export class FakeBox extends BoxClient {
     const chainHash = chainNext(doc.entries.at(-1)?.chainHash ?? genesis(id), token, revision, v.receipt);
     doc.entries.push({ token, signature, revision, ballot: v.ballot, receipt: v.receipt, chainHash });
   }
+  /** 위원 한 명이 부분 복호화를 냈다(아직 전원은 아니다) */
+  submitDecryption(id: string, index: number) {
+    this.decrypted.set(id, (this.decrypted.get(id) ?? new Set()).add(index));
+  }
   /** 개표 위원 전원이 부분 복호화를 냈다 */
   decrypt(id: string, secrets: string[]) {
     const doc = this.boards.get(id)!;
     doc.tally = assembleTally(doc, secrets.map((x, i) => trusteeDecrypt(doc, i, x)));
+    secrets.forEach((_, i) => this.submitDecryption(id, i));
   }
 }
 

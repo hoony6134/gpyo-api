@@ -5,13 +5,19 @@ import { AppConfig } from "../common/config.js";
 import { ApiError } from "../common/errors.js";
 
 export type BoxRegistration = { election: ElectionJson; opensAt: string; closesAt: string };
-export type BoxHead = { status: string; count: number; chainHash: string };
+export type BoxHead = {
+  status: string;
+  count: number;
+  chainHash: string;
+  /** 부분 복호화를 낸 위원 번호와 필요한 수 */
+  decryptions: { submitted: number[]; required: number };
+};
 
 /** 투표함(gpyo-box)에 대한 호출. 시험에서는 프로세스 안의 가짜로 바꿔 끼운다. */
 export abstract class BoxClient {
   /** PUT /internal/elections/:id — 등록·갱신 (서명 필요) */
   abstract registerElection(id: string, body: BoxRegistration): Promise<void>;
-  /** GET /v1/elections/:id — 표 수와 체인 머리. 투표함에 선거가 없으면 null */
+  /** GET /v1/elections/:id — 표 수, 체인 머리, 복호화를 낸 위원. 투표함에 선거가 없으면 null */
   abstract getHead(id: string): Promise<BoxHead | null>;
   /** GET /v1/elections/:id/board */
   abstract getBoard(id: string): Promise<BoardJson>;
@@ -64,9 +70,18 @@ export class HttpBoxClient extends BoxClient {
     const res = await this.call("GET", `/v1/elections/${encodeURIComponent(id)}`);
     if (res.status === 404) return null;
     if (!res.ok) throw unavailable();
-    const j = (await res.json()) as { status?: unknown; head?: { count?: unknown; chainHash?: unknown } };
+    const j = (await res.json()) as {
+      status?: unknown;
+      head?: { count?: unknown; chainHash?: unknown };
+      decryptions?: { submitted?: unknown; required?: unknown };
+    };
     if (typeof j?.head?.count !== "number" || typeof j.head.chainHash !== "string") throw unavailable();
-    return { status: String(j.status ?? ""), count: j.head.count, chainHash: j.head.chainHash };
+    const d = j.decryptions;
+    if (!Array.isArray(d?.submitted) || !d.submitted.every((i) => Number.isInteger(i)) || typeof d.required !== "number") throw unavailable();
+    return {
+      status: String(j.status ?? ""), count: j.head.count, chainHash: j.head.chainHash,
+      decryptions: { submitted: d.submitted as number[], required: d.required },
+    };
   }
 
   async getBoard(id: string): Promise<BoardJson> {

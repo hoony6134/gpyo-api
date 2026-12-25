@@ -214,6 +214,7 @@ export class TrusteeStatusDto {
   @ApiProperty() userId!: string;
   @ApiProperty() name!: string;
   @ApiProperty() keySubmitted!: boolean;
+  @ApiProperty({ description: "투표함에 부분 복호화를 냈는지. 투표함에서 읽지 못하면 false" }) decryptionSubmitted!: boolean;
 }
 
 export class ElectionAdminView {
@@ -235,6 +236,7 @@ export class ElectionAdminView {
   @ApiProperty({ type: Number, nullable: true, description: "선거인 수. 확정 전에는 null" }) electorate!: number | null;
   @ApiProperty({ type: Number, nullable: true, description: "투표권 발급 수" }) issued!: number | null;
   @ApiProperty({ type: Number, nullable: true, description: "투표함의 게시판 기록 수. 투표함에서 읽지 못하면 null" }) boxBallots!: number | null;
+  @ApiProperty({ type: Number, nullable: true, description: "boxBallots 와 같은 값" }) ballots!: number | null;
   @ApiProperty({ type: String, nullable: true, description: "투표함이 알려 준 상태. TALLIED 면 위원 전원이 복호화를 냈다는 뜻" }) boxStatus!: string | null;
   @ApiProperty({ type: [TrusteeStatusDto] }) trustees!: TrusteeStatusDto[];
 }

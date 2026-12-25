@@ -312,7 +312,10 @@ export class ElectionsService {
     const elections = await this.prisma.election.findMany({
       where: { OR: or },
       orderBy: { opensAt: "desc" },
-      include: { electorate: { where: { studentId: user.studentId ?? "", ineligibleAt: null }, select: { tokenIssuedAt: true } } },
+      include: {
+        electorate: { where: { studentId: user.studentId ?? "", ineligibleAt: null }, select: { tokenIssuedAt: true } },
+        trustees: { where: { userId: user.id }, select: { id: true } },
+      },
     });
     return elections.map((e) => ({
       id: e.id, title: e.title, status: effectiveStatus(e, now), opensAt: e.opensAt, closesAt: e.closesAt,
@@ -348,7 +351,7 @@ export class ElectionsService {
     };
   }
 
-  /** 진행 현황. 표 수는 투표함에서 읽는다(읽지 못하면 null). 어느 위원이 복호화를 냈는지는 투표함만 안다. */
+  /** 진행 현황. 표 수와 복호화 제출 여부는 투표함에서 읽는다(읽지 못하면 표 수는 null, 제출 여부는 false). */
   async admin(id: string): Promise<ElectionAdminView> {
     const e = await this.prisma.election.findUnique({
       where: { id },
@@ -364,6 +367,7 @@ export class ElectionsService {
       frozen ? this.prisma.electorateEntry.count({ where: { electionId: id, tokenIssuedAt: { not: null } } }) : null,
       frozen ? this.box.getHead(id).catch(() => null) : null,
     ]);
+    const decrypted = new Set(head?.decryptions.submitted ?? []);
     return {
       id: e.id, orgId: e.orgId, title: e.title, status: effectiveStatus(e, this.clock.now()), opensAt: e.opensAt, closesAt: e.closesAt,
       contests: e.contests.map((c) => ({
@@ -373,8 +377,11 @@ export class ElectionsService {
       rules: e.rules, groupVersionId: e.groupVersionId, categoryFilter: e.categoryFilter,
       turnoutVisibility: e.turnoutVisibility, turnoutRefreshMin: e.turnoutRefreshMin, ballotType: e.ballotType,
       frozenAt: e.frozenAt, rosterHash: e.rosterHash, electorate, issued,
-      boxBallots: head?.count ?? null, boxStatus: head?.status ?? null,
-      trustees: e.trustees.map((t) => ({ index: t.index, userId: t.userId, name: t.user.name, keySubmitted: !!t.keySubmittedAt })),
+      boxBallots: head?.count ?? null, ballots: head?.count ?? null, boxStatus: head?.status ?? null,
+      trustees: e.trustees.map((t) => ({
+        index: t.index, userId: t.userId, name: t.user.name, keySubmitted: !!t.keySubmittedAt,
+        decryptionSubmitted: decrypted.has(t.index),
+      })),
     };
   }
 }
