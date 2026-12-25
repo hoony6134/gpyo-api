@@ -152,6 +152,37 @@ describe("단체 만들기와 확인된 단체", () => {
     assert.deepEqual((await ctx.call("GET", `/elections/${d.electionId}`, { token: voter.token })).body.org, { name: "하우스연합회", verified: true });
   });
 
+  it("권한 목록에는 받은 사람의 이름과 학번이 함께 온다", async () => {
+    const u = await ctx.login(sid(15), "나목련");
+    const mine = await ctx.call("POST", "/orgs", { token: u.token, body: { name: "목련 동아리" } });
+    const list = await ctx.call("GET", `/grants?resourceType=ORGANIZATION&resourceId=${mine.body.id}`, { token: u.token });
+    assert.equal(list.status, 200);
+    assert.equal(list.body.length, 1);
+    assert.equal(list.body[0].role, "ORG_ADMIN");
+    assert.deepEqual(list.body[0].user, { name: "나목련", studentId: sid(15) });
+    // 남의 단체의 권한 목록은 볼 수 없다
+    assert.equal((await ctx.call("GET", `/grants?resourceType=ORGANIZATION&resourceId=${org.orgId}`, { token: u.token })).status, 403);
+  });
+
+  it("감사 로그는 최근 것부터도 쪽을 나눠 읽을 수 있다", async () => {
+    const t = org.admin.token;
+    const total = await ctx.prisma.auditLog.count();
+    const first = await ctx.call("GET", "/audit?order=desc&limit=3", { token: t });
+    assert.equal(first.status, 200);
+    const seqs = first.body.items.map((x: { seq: string }) => Number(x.seq));
+    assert.deepEqual(seqs, [total, total - 1, total - 2]);
+    assert.equal(first.body.next, String(total - 2));
+    const second = await ctx.call("GET", `/audit?order=desc&limit=3&before=${first.body.next}`, { token: t });
+    assert.deepEqual(second.body.items.map((x: { seq: string }) => Number(x.seq)), [total - 3, total - 4, total - 5]);
+    const tail = await ctx.call("GET", "/audit?order=desc&limit=500&before=3", { token: t });
+    assert.deepEqual(tail.body.items.map((x: { seq: string }) => x.seq), ["2", "1"]);
+    assert.equal(tail.body.next, null);
+    assert.equal((await ctx.call("GET", "/audit?order=up", { token: t })).status, 400);
+    assert.equal((await ctx.call("GET", "/audit?before=x", { token: t })).status, 400);
+    // 기본 순서는 그대로다
+    assert.deepEqual((await ctx.call("GET", "/audit?limit=2", { token: t })).body.items.map((x: { seq: string }) => x.seq), ["1", "2"]);
+  });
+
   it("시스템 관리자 계정은 SYSTEM_ADMIN_SUBS 로 정해진다", async () => {
     // 이 시험들이 기대는 전제: ADMIN_ID 로 로그인한 사람만 시스템 범위의 권한을 가진다
     const me = await ctx.call("GET", "/me", { token: (await ctx.login(ADMIN_ID, "관리자")).token });

@@ -64,6 +64,16 @@ export class CreateGrantRequest {
   note?: string;
 }
 
+export class GrantSubjectDto {
+  @ApiProperty() name!: string;
+  @ApiProperty({ type: String, nullable: true }) studentId!: string | null;
+}
+
+/** GET /grants 의 한 항목: 권한 부여와 받은 사람 */
+export class GrantListItem extends GrantDto {
+  @ApiProperty({ type: GrantSubjectDto, description: "권한을 받은 사람" }) user!: GrantSubjectDto;
+}
+
 export class AuditEntryDto {
   @ApiProperty() seq!: string;
   @ApiProperty({ format: "date-time" }) at!: Date;
@@ -78,7 +88,7 @@ export class AuditEntryDto {
 
 export class AuditPage {
   @ApiProperty({ type: [AuditEntryDto] }) items!: AuditEntryDto[];
-  @ApiProperty({ type: String, nullable: true, description: "다음 쪽을 읽을 때 after 로 넘길 값" }) next!: string | null;
+  @ApiProperty({ type: String, nullable: true, description: "다음 쪽을 읽을 때 after 로(order=desc 면 before 로) 넘길 값" }) next!: string | null;
 }
 
 export class AuditVerifyResponse {
@@ -250,12 +260,12 @@ export class AdminController {
   }
 
   @Get("grants")
-  @ApiOkResponse({ type: [GrantDto] })
+  @ApiOkResponse({ type: [GrantListItem] })
   async listGrants(
     @CurrentUser() user: RequestUser,
     @Query("resourceType") resourceType?: string,
     @Query("resourceId") resourceId?: string,
-  ): Promise<GrantDto[]> {
+  ): Promise<GrantListItem[]> {
     if (!resourceType || !(resourceType in ResourceType)) throw badRequest("resourceType 을 지정해 주세요.");
     const target = (await this.rbac.chain({ type: resourceType as ResourceType, id: resourceId ?? null }))[0];
     await this.rbac.require(user.id, "grant.manage", target);
@@ -263,8 +273,9 @@ export class AdminController {
     const grants = await this.prisma.grant.findMany({
       where: { resourceType: target.type, resourceId: target.id, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
       orderBy: { createdAt: "asc" },
+      include: { user: { select: { name: true, studentId: true } } },
     });
-    return grants.map(grantDto);
+    return grants.map((g) => ({ ...grantDto(g), user: { name: g.user.name, studentId: g.user.studentId } }));
   }
 
   @Delete("grants/:id")
@@ -287,6 +298,7 @@ export class AdminController {
   /**
    * 감사 로그. electionId 를 주면 그 선거의 기록만(그 선거의 audit.view 필요), 없으면 전체(시스템 범위의 audit.view 필요).
    * 읽은 사실은 기록하지 않는다(읽기가 로그를 늘리면 체인 대조가 번거로워진다).
+   * 기본은 오래된 것부터(after 뒤의 것). order=desc 면 최근 것부터(before 앞의 것).
    */
   @Get("audit")
   @ApiOkResponse({ type: AuditPage })
@@ -295,15 +307,23 @@ export class AdminController {
     @Query("electionId") electionId?: string,
     @Query("after") after?: string,
     @Query("limit") limit?: string,
+    @Query("order") order?: string,
+    @Query("before") before?: string,
   ): Promise<AuditPage> {
     await this.rbac.require(user.id, "audit.view", electionId ? { type: "ELECTION", id: electionId } : { type: "SYSTEM", id: null });
     const take = Math.min(Math.max(Number(limit) || 100, 1), 500);
     if (after !== undefined && !/^\d+$/.test(after)) throw badRequest("after 는 숫자여야 합니다.");
+    if (before !== undefined && !/^\d+$/.test(before)) throw badRequest("before 는 숫자여야 합니다.");
+    if (order !== undefined && order !== "asc" && order !== "desc") throw badRequest("order 는 asc 또는 desc 여야 합니다.");
+    const seq: Prisma.BigIntFilter = {
+      ...(after !== undefined ? { gt: BigInt(after) } : {}),
+      ...(before !== undefined ? { lt: BigInt(before) } : {}),
+    };
     const where: Prisma.AuditLogWhereInput = {
       ...(electionId ? { resourceType: "ELECTION", resourceId: electionId } : {}),
-      ...(after !== undefined ? { seq: { gt: BigInt(after) } } : {}),
+      ...(after !== undefined || before !== undefined ? { seq } : {}),
     };
-    const rows = await this.prisma.auditLog.findMany({ where, orderBy: { seq: "asc" }, take });
+    const rows = await this.prisma.auditLog.findMany({ where, orderBy: { seq: order ?? "asc" }, take });
     return {
       items: rows.map((r) => ({ ...r, seq: r.seq.toString() })),
       next: rows.length === take ? rows[rows.length - 1].seq.toString() : null,
