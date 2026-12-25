@@ -1,0 +1,261 @@
+// e2e 시험 도구: 실제 PostgreSQL + 실제 HTTP. 투표함만 프로세스 안의 가짜로 바꾼다.
+import "reflect-metadata";
+import { randomBytes } from "node:crypto";
+import type { AddressInfo } from "node:net";
+import type { INestApplication } from "@nestjs/common";
+import { Test } from "@nestjs/testing";
+import {
+  assembleTally, type BoardJson, castVote, chainNext, type ElectionJson, genesis, issuerKey, newToken, token as blindToken,
+  tokenMessage, trusteeDecrypt, trusteeKeygen,
+} from "gpyo-crypto";
+import { configureApp } from "../src/app.js";
+import { AppModule } from "../src/app.module.js";
+import { BoxClient, type BoxHead, type BoxRegistration } from "../src/box/box-client.js";
+import { Clock } from "../src/common/clock.js";
+import { AppConfig, loadConfig } from "../src/common/config.js";
+import { ApiError } from "../src/common/errors.js";
+import { PrismaService } from "../src/common/prisma.service.js";
+
+export const DATABASE_URL = process.env.DATABASE_URL ?? "postgresql://postgres@127.0.0.1:54331/gpyo_api_test";
+export const WEB_ORIGIN = "http://localhost:5173";
+export const ADMIN_ID = "20255000";
+
+/** 시험에서 시각을 옮길 수 있는 시계 */
+export class FakeClock extends Clock {
+  private offsetMs = 0;
+  override now(): Date {
+    return new Date(Date.now() + this.offsetMs);
+  }
+  /** 지금이 이 시각이 되도록 맞춘다 */
+  set(t: Date) {
+    this.offsetMs = t.getTime() - Date.now();
+  }
+  advance(ms: number) {
+    this.offsetMs += ms;
+  }
+}
+
+/** 프로세스 안의 가짜 투표함. gpyo-crypto 의 test/simulate.ts 와 같은 방법으로 게시판을 만든다. */
+export class FakeBox extends BoxClient {
+  readonly registered = new Map<string, BoxRegistration>();
+  readonly boards = new Map<string, BoardJson>();
+  failNextRegister = false;
+
+  async registerElection(id: string, body: BoxRegistration): Promise<void> {
+    if (this.failNextRegister) {
+      this.failNextRegister = false;
+      throw new ApiError(502, "BOX_UNAVAILABLE", "투표함 서비스에 연결할 수 없습니다.");
+    }
+    this.registered.set(id, structuredClone(body));
+    if (!this.boards.has(id)) this.boards.set(id, { format: "gpyo-board/v1", election: body.election, entries: [], tally: null });
+  }
+  async getHead(id: string): Promise<BoxHead | null> {
+    const b = this.boards.get(id);
+    if (!b) return null;
+    return { status: b.tally ? "TALLIED" : "OPEN", count: b.entries.length, chainHash: b.entries.at(-1)?.chainHash ?? genesis(id) };
+  }
+  async getBoard(id: string): Promise<BoardJson> {
+    const b = this.boards.get(id);
+    if (!b) throw new ApiError(502, "BOX_UNAVAILABLE", "투표함 서비스에 연결할 수 없습니다.");
+    return structuredClone(b);
+  }
+
+  /** 유권자의 브라우저 + 투표함: 표를 만들어 게시판에 덧붙인다 */
+  cast(id: string, token: string, signature: string, choices: number[], revision = 0) {
+    const doc = this.boards.get(id)!;
+    const v = castVote(doc.election, token, choices);
+    const chainHash = chainNext(doc.entries.at(-1)?.chainHash ?? genesis(id), token, revision, v.receipt);
+    doc.entries.push({ token, signature, revision, ballot: v.ballot, receipt: v.receipt, chainHash });
+  }
+  /** 개표 위원 전원이 부분 복호화를 냈다 */
+  decrypt(id: string, secrets: string[]) {
+    const doc = this.boards.get(id)!;
+    doc.tally = assembleTally(doc, secrets.map((x, i) => trusteeDecrypt(doc, i, x)));
+  }
+}
+
+export type Res<T = any> = { status: number; body: T; headers: Headers }; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+export type Ctx = {
+  app: INestApplication;
+  url: string;
+  prisma: PrismaService;
+  clock: FakeClock;
+  box: FakeBox;
+  config: AppConfig;
+  call: (method: string, path: string, opts?: { token?: string; body?: unknown; form?: FormData; headers?: Record<string, string> }) => Promise<Res>;
+  login: (studentId: string, name?: string) => Promise<{ token: string; id: string }>;
+  close: () => Promise<void>;
+};
+
+export function testEnv(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    DATABASE_URL,
+    AUTH_MODE: "dev",
+    SESSION_SECRET: "test-session-secret-0123456789abcdef",
+    SESSION_TTL_MIN: "5256000",
+    ISSUER_KEK: randomBytes(32).toString("hex"),
+    BOX_URL: "http://127.0.0.1:9",
+    BOX_PUBLIC_URL: "https://box.example.test",
+    BOX_SIGNING_KEY: randomBytes(32).toString("hex"),
+    WEB_ORIGIN,
+    SYSTEM_ADMIN_SUBS: `dev:${ADMIN_ID}`,
+    ...extra,
+  };
+}
+
+/** 앱을 임의 포트에 띄운다. reset 이면 DB 를 비운다. */
+export async function startApp(opts: { env?: Record<string, string>; reset?: boolean } = {}): Promise<Ctx> {
+  const config = loadConfig(testEnv(opts.env));
+  const clock = new FakeClock();
+  const box = new FakeBox();
+  const mod = await Test.createTestingModule({ imports: [AppModule] })
+    .overrideProvider(AppConfig).useValue(config)
+    .overrideProvider(Clock).useValue(clock)
+    .overrideProvider(BoxClient).useValue(box)
+    .compile();
+  const app = mod.createNestApplication({ logger: ["error"] });
+  configureApp(app);
+  await app.listen(0, "127.0.0.1");
+  const url = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/v1`;
+  const prisma = app.get(PrismaService);
+  if (opts.reset !== false) await resetDb(prisma);
+
+  const call: Ctx["call"] = async (method, path, o = {}) => {
+    const headers: Record<string, string> = { ...o.headers };
+    if (o.token) headers.authorization = `Bearer ${o.token}`;
+    let body: string | FormData | undefined;
+    if (o.form) body = o.form;
+    else if (o.body !== undefined) {
+      headers["content-type"] = "application/json";
+      body = JSON.stringify(o.body);
+    }
+    const res = await fetch(url + path, { method, headers, body });
+    const text = await res.text();
+    let parsed: unknown = text;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      /* JSON 이 아니면 글자 그대로 */
+    }
+    return { status: res.status, body: parsed, headers: res.headers };
+  };
+  const login: Ctx["login"] = async (studentId, name = "김지스트") => {
+    const r = await call("POST", "/auth/dev-login", { body: { studentId, name, email: `s${studentId}@gm.gist.ac.kr` } });
+    if (r.status !== 200) throw new Error(`dev-login ${studentId}: ${r.status} ${JSON.stringify(r.body)}`);
+    return { token: r.body.token, id: r.body.user.id };
+  };
+  return { app, url, prisma, clock, box, config, call, login, close: () => app.close() };
+}
+
+export async function resetDb(prisma: PrismaService): Promise<void> {
+  const tables = await prisma.$queryRaw<{ tablename: string }[]>`
+    SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> '_prisma_migrations'`;
+  await prisma.$executeRawUnsafe(`TRUNCATE ${tables.map((t) => `"${t.tablename}"`).join(", ")} RESTART IDENTITY CASCADE`);
+}
+
+/** 가짜 학번: 2025 5 NNN */
+export const sid = (n: number) => `20255${String(n).padStart(3, "0")}`;
+
+export type Org = { admin: { token: string; id: string }; orgAdmin: { token: string; id: string }; orgId: string };
+
+/** 시스템 관리자가 조직을 만들고 조직 관리자를 지정한다 */
+export async function setupOrg(ctx: Ctx, slug = "house"): Promise<Org> {
+  const admin = await ctx.login(ADMIN_ID, "관리자");
+  const orgAdmin = await ctx.login(sid(999), "조직관리자");
+  const org = await ctx.call("POST", "/orgs", { token: admin.token, body: { slug, name: "하우스연합회" } });
+  if (org.status !== 201) throw new Error(`org: ${JSON.stringify(org.body)}`);
+  const g = await ctx.call("POST", "/grants", {
+    token: admin.token,
+    body: { userId: orgAdmin.id, role: "ORG_ADMIN", resourceType: "ORGANIZATION", resourceId: org.body.id },
+  });
+  if (g.status !== 201) throw new Error(`grant: ${JSON.stringify(g.body)}`);
+  return { admin, orgAdmin, orgId: org.body.id };
+}
+
+export type Draft = {
+  electionId: string;
+  groupId: string;
+  versionId: string;
+  trustees: { token: string; id: string; x?: string }[];
+};
+
+export type ElectionOpts = {
+  members?: { studentId: string; name: string; category?: string }[];
+  count?: number;
+  trustees?: number;
+  rules?: Record<string, unknown>;
+  turnoutVisibility?: "NONE" | "ELECTORATE" | "PUBLIC";
+  turnoutRefreshMin?: number;
+  categoryFilter?: string;
+  contests?: unknown[];
+  opensInMs?: number;
+  durationMs?: number;
+  name?: string;
+};
+
+let seq = 0;
+
+/** 명단 → 초안 → 개표 위원 지정까지 */
+export async function setupDraft(ctx: Ctx, org: Org, o: ElectionOpts = {}): Promise<Draft> {
+  const t = org.orgAdmin.token;
+  const name = o.name ?? `명단 ${++seq}`;
+  const group = await ctx.call("POST", `/orgs/${org.orgId}/groups`, { token: t, body: { name } });
+  const rows = o.members ?? Array.from({ length: o.count ?? 5 }, (_, i) => ({ studentId: sid(i + 1), name: "김지스트" }));
+  const ver = await ctx.call("POST", `/groups/${group.body.id}/versions`, { token: t, body: { rows } });
+  if (ver.status !== 201) throw new Error(`roster: ${JSON.stringify(ver.body)}`);
+  const now = ctx.clock.now().getTime();
+  const opensAt = new Date(now + (o.opensInMs ?? 3_600_000));
+  const el = await ctx.call("POST", `/orgs/${org.orgId}/elections`, {
+    token: t,
+    body: {
+      title: "제16대 G하우스장 선거",
+      opensAt: opensAt.toISOString(),
+      closesAt: new Date(opensAt.getTime() + (o.durationMs ?? 86_400_000)).toISOString(),
+      contests: o.contests ?? [
+        { title: "하우스장", type: "SINGLE", options: [{ label: "기호 1", number: 1 }, { label: "기호 2", number: 2 }, { label: "기권" }] },
+        { title: "회칙 개정", type: "YES_NO" },
+      ],
+      rules: o.rules ?? { revote: false },
+      groupVersionId: ver.body.versionId,
+      ...(o.categoryFilter ? { categoryFilter: o.categoryFilter } : {}),
+      turnoutVisibility: o.turnoutVisibility ?? "NONE",
+      turnoutRefreshMin: o.turnoutRefreshMin ?? 10,
+      ballotType: "SECRET",
+    },
+  });
+  if (el.status !== 201) throw new Error(`election: ${JSON.stringify(el.body)}`);
+  const trustees: Draft["trustees"] = [];
+  for (let i = 0; i < (o.trustees ?? 2); i++) trustees.push(await ctx.login(sid(900 + i), `위원${i}`));
+  const tr = await ctx.call("PUT", `/elections/${el.body.id}/trustees`, { token: t, body: { userIds: trustees.map((x) => x.id) } });
+  if (tr.status !== 200) throw new Error(`trustees: ${JSON.stringify(tr.body)}`);
+  return { electionId: el.body.id, groupId: group.body.id, versionId: ver.body.versionId, trustees };
+}
+
+/** 위원들이 실제 키(trusteeKeygen)를 만들어 내고, 관리자가 확정한다 */
+export async function freeze(ctx: Ctx, org: Org, d: Draft): Promise<ElectionJson> {
+  for (const [i, tr] of d.trustees.entries()) {
+    const k = trusteeKeygen(d.electionId, i);
+    tr.x = k.x;
+    const r = await ctx.call("POST", `/elections/${d.electionId}/trustees/me/key`, { token: tr.token, body: k.pub });
+    if (r.status !== 200) throw new Error(`key ${i}: ${JSON.stringify(r.body)}`);
+  }
+  const r = await ctx.call("POST", `/elections/${d.electionId}/freeze`, { token: org.orgAdmin.token });
+  if (r.status !== 200) throw new Error(`freeze: ${JSON.stringify(r.body)}`);
+  return ctx.box.registered.get(d.electionId)!.election;
+}
+
+/** 유권자의 브라우저가 하는 일: 토큰을 뽑아 가리고, 발급받아 가림을 벗긴다 */
+export async function obtainToken(ctx: Ctx, election: ElectionJson, userToken: string) {
+  const token = newToken();
+  const msg = tokenMessage(election.id, token);
+  const pk = issuerKey(election);
+  const { blinded, inv } = blindToken.blind(pk, msg);
+  const res = await ctx.call("POST", `/elections/${election.id}/token`, { token: userToken, body: { blinded: Buffer.from(blinded).toString("hex") } });
+  if (res.status !== 200) return { res, token, signature: null as string | null };
+  const sig = blindToken.finalize(pk, msg, Uint8Array.from(Buffer.from(res.body.blindSig, "hex")), inv);
+  return { res, token, signature: Buffer.from(sig).toString("hex") };
+}
+
+export const blindedFor = (election: ElectionJson): string =>
+  Buffer.from(blindToken.blind(issuerKey(election), tokenMessage(election.id, newToken())).blinded).toString("hex");

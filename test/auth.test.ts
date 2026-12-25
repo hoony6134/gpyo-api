@@ -1,0 +1,168 @@
+import assert from "node:assert/strict";
+import type { webcrypto } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { after, before, describe, it } from "node:test";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { ADMIN_ID, type Ctx, sid, startApp, WEB_ORIGIN } from "./helpers.js";
+
+describe("개발용 로그인과 세션", () => {
+  let ctx: Ctx;
+  before(async () => { ctx = await startApp(); });
+  after(() => ctx.close());
+
+  it("dev-login → 세션 JWT → /me", async () => {
+    const r = await ctx.call("POST", "/auth/dev-login", { body: { studentId: sid(1), name: "김지스트", email: "Gist@GM.gist.ac.kr" } });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.user.studentId, sid(1));
+    assert.equal(r.body.user.email, "gist@gm.gist.ac.kr");
+    const me = await ctx.call("GET", "/me", { token: r.body.token });
+    assert.equal(me.status, 200);
+    assert.equal(me.body.user.name, "김지스트");
+    assert.deepEqual(me.body.grants, []);
+  });
+
+  it("세션이 없거나 틀리면 401 이고 오류 본문은 { code, message }", async () => {
+    const none = await ctx.call("GET", "/me");
+    assert.equal(none.status, 401);
+    assert.deepEqual(Object.keys(none.body).sort(), ["code", "message"]);
+    assert.equal(none.body.code, "UNAUTHORIZED");
+    const bad = await ctx.call("GET", "/me", { token: "not-a-jwt" });
+    assert.equal(bad.status, 401);
+  });
+
+  it("학부생 학번 형식이 아니면 로그인할 수 없다", async () => {
+    for (const studentId of ["20251001", "2025500", "202550011", "19995001"]) {
+      const r = await ctx.call("POST", "/auth/dev-login", { body: { studentId, name: "김지스트", email: "a@gist.ac.kr" } });
+      assert.equal(r.status, 403, studentId);
+      assert.equal(r.body.code, "NOT_UNDERGRAD");
+    }
+  });
+
+  it("입력이 틀리면 400 VALIDATION_FAILED", async () => {
+    const r = await ctx.call("POST", "/auth/dev-login", { body: { studentId: sid(1), name: "김지스트", email: "a@gist.ac.kr", extra: 1 } });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.code, "VALIDATION_FAILED");
+  });
+
+  it("SYSTEM_ADMIN_SUBS 의 계정은 첫 로그인에 시스템 관리자가 되고, 다시 로그인해도 한 번만 받는다", async () => {
+    const a = await ctx.login(ADMIN_ID);
+    await ctx.login(ADMIN_ID);
+    const me = await ctx.call("GET", "/me", { token: a.token });
+    assert.equal(me.body.grants.length, 1);
+    assert.equal(me.body.grants[0].role, "SYSTEM_ADMIN");
+    assert.equal(me.body.grants[0].resourceType, "SYSTEM");
+  });
+
+  it("CORS 는 WEB_ORIGIN 만 허용한다", async () => {
+    const ok = await ctx.call("GET", "/me", { headers: { origin: WEB_ORIGIN } });
+    assert.equal(ok.headers.get("access-control-allow-origin"), WEB_ORIGIN);
+    assert.equal(ok.headers.get("access-control-allow-credentials"), null);
+    const other = await ctx.call("GET", "/me", { headers: { origin: "https://evil.example" } });
+    assert.equal(other.headers.get("access-control-allow-origin"), null);
+  });
+
+  it("OpenAPI 문서를 /v1/docs-json 으로 준다", async () => {
+    const r = await ctx.call("GET", "/docs-json");
+    assert.equal(r.status, 200);
+    assert.ok(r.body.paths["/v1/elections/{id}/token"].post);
+    assert.ok(r.body.paths["/v1/elections/{id}/turnout"].get);
+    assert.ok(r.body.components.schemas.TurnoutResponse.properties.pct);
+  });
+});
+
+describe("OIDC ID 토큰 검증 (로컬 JWKS)", () => {
+  let ctx: Ctx;
+  let jwks: Server;
+  let issuer: string;
+  const audience = "gpyo-web-client";
+  let sign: (claims: Record<string, unknown>, o?: { key?: webcrypto.CryptoKey; aud?: string; iss?: string; exp?: string }) => Promise<string>;
+  let otherKey: webcrypto.CryptoKey;
+
+  before(async () => {
+    const kp = await generateKeyPair("RS256");
+    otherKey = (await generateKeyPair("RS256")).privateKey;
+    const jwk = { ...(await exportJWK(kp.publicKey)), kid: "k1", alg: "RS256", use: "sig" };
+    jwks = createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ keys: [jwk] }));
+    });
+    await new Promise<void>((r) => jwks.listen(0, "127.0.0.1", r));
+    issuer = `http://127.0.0.1:${(jwks.address() as AddressInfo).port}`;
+    sign = (claims, o = {}) =>
+      new SignJWT(claims)
+        .setProtectedHeader({ alg: "RS256", kid: "k1" })
+        .setIssuer(o.iss ?? issuer)
+        .setAudience(o.aud ?? audience)
+        .setIssuedAt()
+        .setExpirationTime(o.exp ?? "5m")
+        .sign(o.key ?? kp.privateKey);
+    ctx = await startApp({
+      env: {
+        AUTH_MODE: "oidc", OIDC_ISSUER: issuer, OIDC_AUDIENCE: audience, OIDC_JWKS_URL: `${issuer}/jwks`,
+        OIDC_STUDENT_ID_CLAIM: "sid", SYSTEM_ADMIN_SUBS: "",
+      },
+    });
+  });
+  after(async () => {
+    await ctx.close();
+    jwks.close();
+  });
+
+  const good = { sub: "user-1", name: "김지스트", email: "gist@gm.gist.ac.kr", sid: sid(7), is_student_id_verified: true };
+
+  it("올바른 토큰이면 세션을 준다 (학번 클레임 이름은 설정값)", async () => {
+    const r = await ctx.call("POST", "/auth/session", { body: { idToken: await sign(good) } });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.user.studentId, sid(7));
+    const me = await ctx.call("GET", "/me", { token: r.body.token });
+    assert.equal(me.status, 200);
+    const u = await ctx.prisma.user.findUniqueOrThrow({ where: { sub: "user-1" } });
+    assert.equal(u.studentIdVerified, true);
+  });
+
+  it("서명 키·발급자·대상·만료가 틀리면 401", async () => {
+    const cases = [
+      await sign(good, { key: otherKey }),
+      await sign(good, { iss: "https://other.example" }),
+      await sign(good, { aud: "someone-else" }),
+      await sign(good, { exp: "-1m" }),
+      "garbage",
+    ];
+    for (const idToken of cases) {
+      const r = await ctx.call("POST", "/auth/session", { body: { idToken } });
+      assert.equal(r.status, 401);
+      assert.equal(r.body.code, "INVALID_ID_TOKEN");
+    }
+  });
+
+  it("alg=none 과 HS256 토큰은 받지 않는다", async () => {
+    const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+    const payload = { ...good, iss: issuer, aud: audience, exp: Math.floor(Date.now() / 1000) + 300 };
+    const none = `${b64({ alg: "none" })}.${b64(payload)}.`;
+    const hs = await new SignJWT(payload).setProtectedHeader({ alg: "HS256" }).sign(new TextEncoder().encode("x".repeat(32)));
+    for (const idToken of [none, hs]) {
+      const r = await ctx.call("POST", "/auth/session", { body: { idToken } });
+      assert.equal(r.status, 401);
+    }
+  });
+
+  it("학번이 인증되지 않았거나 학부생이 아니면 403", async () => {
+    for (const claims of [
+      { ...good, sub: "u2", is_student_id_verified: false },
+      { ...good, sub: "u3", sid: "20241001" },
+      { sub: "u4", name: "교직원", email: "staff@gist.ac.kr" },
+    ]) {
+      const r = await ctx.call("POST", "/auth/session", { body: { idToken: await sign(claims) } });
+      assert.equal(r.status, 403);
+      assert.equal(r.body.code, "NOT_UNDERGRAD");
+    }
+    assert.equal(await ctx.prisma.user.count({ where: { sub: { in: ["u2", "u3", "u4"] } } }), 0);
+  });
+
+  it("AUTH_MODE=oidc 에서는 dev-login 이 404", async () => {
+    const r = await ctx.call("POST", "/auth/dev-login", { body: { studentId: sid(1), name: "김지스트", email: "a@gist.ac.kr" } });
+    assert.equal(r.status, 404);
+    assert.equal(r.body.code, "NOT_FOUND");
+  });
+});
