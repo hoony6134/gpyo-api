@@ -9,7 +9,7 @@ import { CurrentUser, RequirePerm, type RequestUser } from "../auth/decorators.j
 import { Clock } from "../common/clock.js";
 import { badRequest, conflict, forbidden, notFound } from "../common/errors.js";
 import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
-import { isPermission, ROLE_PERMISSIONS } from "./permissions.js";
+import { ELECTION_SCOPE_ROLES, isPermission, ROLE_PERMISSIONS } from "./permissions.js";
 import { RbacService } from "./rbac.service.js";
 
 export const ORG_LOCK_KEY = 7_496_002; // pg_advisory_xact_lock(키, 사용자 해시): 같은 사람의 단체 만들기를 한 줄로 세운다
@@ -235,16 +235,18 @@ export class AdminController {
 
   // ── 사용자 찾기 (권한 부여·개표 위원 지정용) ──
 
-  /** 학번으로 로그인한 적이 있는 사용자를 찾는다. 어떤 권한이든 하나라도 가진 사람만 쓸 수 있다. */
+  /** 학번이나 이메일(전체 일치)로 로그인한 적이 있는 사용자를 찾는다. 어떤 권한이든 하나라도 가진 사람만 쓸 수 있다. */
   @Get("users")
   @ApiOkResponse({ type: [UserDto] })
-  async findUsers(@CurrentUser() user: RequestUser, @Query("studentId") studentId?: string): Promise<UserDto[]> {
+  async findUsers(@CurrentUser() user: RequestUser, @Query("studentId") studentId?: string, @Query("email") email?: string): Promise<UserDto[]> {
     if ((await this.rbac.activeGrants(user.id)).length === 0) {
       await this.audit.append({ actorId: user.id, action: "user.lookup.denied", resourceType: "SYSTEM" });
       throw forbidden("이 작업을 할 권한이 없습니다.");
     }
-    if (!studentId) throw badRequest("studentId 를 지정해 주세요.");
-    const users = await this.prisma.user.findMany({ where: { studentId, studentIdVerified: true }, take: 10 });
+    if (!studentId && !email) throw badRequest("studentId 나 email 을 지정해 주세요.");
+    const users = await this.prisma.user.findMany({
+      where: studentId ? { studentId, studentIdVerified: true } : { email: { equals: email!.trim(), mode: "insensitive" } }, take: 10,
+    });
     await this.audit.append({ actorId: user.id, action: "user.lookup", resourceType: "SYSTEM", detail: { found: users.map((u) => u.id) } });
     return users.map((u) => ({ id: u.id, name: u.name, email: u.email, studentId: u.studentId }));
   }
@@ -258,6 +260,9 @@ export class AdminController {
     if (body.permission && !isPermission(body.permission)) throw badRequest("알 수 없는 권한입니다.");
     if ((body.resourceType === "SYSTEM") !== !body.resourceId) throw badRequest("SYSTEM 이 아닌 자원에는 resourceId 가 필요합니다.");
     if (body.role === "SYSTEM_ADMIN" && body.resourceType !== "SYSTEM") throw badRequest("SYSTEM_ADMIN 은 SYSTEM 범위에만 줄 수 있습니다.");
+    if (body.role && body.resourceType === "ELECTION" && !ELECTION_SCOPE_ROLES.includes(body.role)) {
+      throw badRequest("선거 하나에는 선거 관리자, 자격 심사자, 참관인, 감사 역할만 줄 수 있습니다.", "ROLE_NOT_FOR_ELECTION");
+    }
 
     const scopes = await this.rbac.chain({ type: body.resourceType, id: body.resourceId ?? null });
     const target = scopes[0];
