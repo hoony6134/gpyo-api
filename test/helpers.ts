@@ -101,7 +101,7 @@ export class FakeBox extends BoxClient {
     const doc = this.boards.get(id)!;
     const key = keyMode(doc.election);
     if (key.mode === "all") {
-      doc.tally = assembleTally(doc, secrets.map((x, i) => trusteeDecrypt(doc, i, x)));
+      doc.tally = assembleTally(doc, secrets.map((x, i) => trusteeDecrypt(doc, i, x, boardHead(doc))));
       secrets.forEach((_, i) => this.submitDecryption(id, i));
       return;
     }
