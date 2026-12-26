@@ -201,6 +201,9 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
 
     const entry = await ctx.prisma.electorateEntry.findUniqueOrThrow({ where: { electionId_studentId: { electionId: d.electionId, studentId: sid(1) } } });
     assert.ok(entry.tokenIssuedAt);
+    // 발급 시각은 날짜까지만 남는다(한국 시간 자정): 공개 게시판의 표 순서와 짝지을 수 있는 정밀한 시각은 적지 않는다
+    assert.equal((entry.tokenIssuedAt.getTime() + 9 * HOUR) % (24 * HOUR), 0);
+    assert.ok(ctx.clock.now().getTime() - entry.tokenIssuedAt.getTime() < 24 * HOUR);
     assert.equal(entry.userId, voters[0].id);
     const after = await ctx.call("GET", E(), { token: voters[0].token });
     assert.equal(after.body.me.tokenIssuedAt, entry.tokenIssuedAt.toISOString());

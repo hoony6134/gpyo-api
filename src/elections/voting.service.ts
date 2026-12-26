@@ -14,6 +14,16 @@ import { effectiveStatus, milestoneProgress, milestonesOf, pct, quorumOf, type R
 
 const ACCOUNT_USED: unique symbol = Symbol("ACCOUNT_USED");
 
+/**
+ * 비밀투표의 발급 시각은 날짜까지만 적는다(한국 시간 자정으로 내림). 공개 게시판의 표에는 순서가 있어서, 선거인마다 발급 시각을
+ * 밀리초로 적어 두면 DB 를 읽을 수 있는 사람이 "k 번째로 받은 사람 = k 번째 표"로 짝지을 수 있다(웹은 받자마자 표를 낸다).
+ * 투표율·개표 기준은 "받았는가"만 세므로 영향이 없다. 본인 화면의 tokenIssuedAt 도 같은 값(그날 0시)이 된다.
+ */
+export const ISSUED_AT_GRANULARITY_MS = 86_400_000;
+const KST_OFFSET_MS = 9 * 3_600_000;
+export const coarseIssuedAt = (now: Date): Date =>
+  new Date(Math.floor((now.getTime() + KST_OFFSET_MS) / ISSUED_AT_GRANULARITY_MS) * ISSUED_AT_GRANULARITY_MS - KST_OFFSET_MS);
+
 /** 이 계정이 이 선거에서 지금의 학번이 아닌 다른 선거인의 행으로 이미 투표권을 받았는가(기명투표는 표를 냈는가) */
 const claimedByAccount = async (tx: Tx, electionId: string, userId: string, studentId: string): Promise<boolean> =>
   (await tx.electorateEntry.count({ where: { electionId, userId, tokenIssuedAt: { not: null }, studentId: { not: studentId } } })) > 0;
@@ -30,7 +40,8 @@ export class VotingService {
   /**
    * 투표권 발급. 선거인이고, 투표 중이고, 아직 받지 않았을 때만 가린 값에 서명한다.
    *
-   * - "아직 받지 않았다"의 확인과 발급 시각 기록은 조건부 UPDATE 한 번으로 한다(tokenIssuedAt IS NULL 인 행만 바뀐다).
+   * - "아직 받지 않았다"의 확인과 발급 기록은 조건부 UPDATE 한 번으로 한다(tokenIssuedAt IS NULL 인 행만 바뀐다).
+   *   적는 값은 발급한 날짜까지만이다(coarseIssuedAt): 정확한 시각은 어디에도 남기지 않는다.
    *   동시에 여러 요청이 와도 한 요청만 행을 바꾸고 나머지는 409 를 받는다.
    * - 가린 값과 서명은 어디에도 저장하지 않고 로그에도 남기지 않는다. 응답을 받지 못하면 재발급 절차(다음 단계)로만 다시 받을 수 있다.
    * - 감사 로그에는 "이 선거에서 발급이 한 건 있었다"만 남긴다. 누가 받았는지는 선거인 명부의 tokenIssuedAt 에만 있다.
@@ -59,6 +70,7 @@ export class VotingService {
       await deny("NOT_OPEN", false);
       throw conflict("ELECTION_NOT_OPEN", "지금은 투표 시간이 아닙니다.");
     }
+    const issuedAt = coarseIssuedAt(now);
     // 기명투표에는 투표권(익명 토큰)이 없다
     if (e.ballotType !== "SECRET") throw badRequest("기명투표는 투표권을 발급하지 않습니다.", "OPEN_BALLOT");
     const pub = electionJsonOf(e)!.issuerKey;
@@ -76,10 +88,10 @@ export class VotingService {
       const claimed = entry
         ? await tx.electorateEntry.updateMany({
             where: { id: entry.id, tokenIssuedAt: null, ineligibleAt: null },
-            data: { tokenIssuedAt: now, userId: user.id },
+            data: { tokenIssuedAt: issuedAt, userId: user.id },
           })
         : await tx.electorateEntry.createMany({
-            data: [{ electionId, studentId, name: user.name, source: "LOGIN", userId: user.id, tokenIssuedAt: now }],
+            data: [{ electionId, studentId, name: user.name, source: "LOGIN", userId: user.id, tokenIssuedAt: issuedAt }],
             skipDuplicates: true,
           });
       if (claimed.count !== 1) return null;
