@@ -10,6 +10,12 @@ export type ResourceRef = { type: ResourceType; id: string | null };
 
 const key = (r: ResourceRef) => `${r.type}:${r.id ?? ""}`;
 
+/**
+ * 단체 id 처럼 생긴 문자열인가(Prisma 의 cuid: c 로 시작하는 소문자·숫자 25자).
+ * 단체는 id 로도 주소 이름(slug)으로도 가리킬 수 있으므로, slug 가 어떤 단체의 id 와 같아질 수 있으면 안 된다.
+ */
+export const looksLikeOrgId = (s: string): boolean => /^c[a-z0-9]{24}$/.test(s);
+
 export const grantAllows = (g: Pick<Grant, "role" | "permission">, perm: Permission): boolean =>
   g.permission === perm || (g.role !== null && ROLE_PERMISSIONS[g.role].includes(perm));
 
@@ -22,12 +28,17 @@ export class RbacService {
   ) {}
 
   /**
-   * 조직을 id 또는 slug 로 찾는다. 개인 공간은 단체가 아니므로 없는 것으로 답한다:
-   * 단체를 가리키는 경로(이름 바꾸기, 확인 표시, 명단, 단체 범위의 권한 부여)는 모두 여기를 지난다.
+   * 조직을 id 로 찾고, 그런 id 가 없을 때만 slug 로 찾는다. 개인 공간은 단체가 아니므로 없는 것으로 답한다:
+   * 단체를 가리키는 경로(이름 바꾸기, 확인 표시, 명단, 선거 만들기)는 모두 여기를 지난다.
+   *
+   * 늘 id 가 먼저다. id 와 slug 를 한 번에(OR 로) 찾으면 다른 단체의 id 를 slug 로 가진 단체가 있을 때
+   * 어느 쪽이 나올지 정해지지 않는다. 그런 slug 는 만들 때도 막고(POST /orgs) DB 의 CHECK 로도 막는다.
    */
   async findOrg(idOrSlug: string) {
-    const org = await this.prisma.organization.findFirst({ where: { personal: false, OR: [{ id: idOrSlug }, { slug: idOrSlug }] } });
-    if (!org) throw notFound("조직을 찾을 수 없습니다.");
+    const org =
+      (await this.prisma.organization.findUnique({ where: { id: idOrSlug } })) ??
+      (await this.prisma.organization.findUnique({ where: { slug: idOrSlug } }));
+    if (!org || org.personal) throw notFound("조직을 찾을 수 없습니다.");
     return org;
   }
 
@@ -46,7 +57,9 @@ export class RbacService {
       case "SYSTEM":
         return [system];
       case "ORGANIZATION": {
-        const org = await this.findOrg(ref.id ?? "");
+        // 권한은 id 로만 따진다. 주소 이름(slug)은 경로를 받는 쪽(AccessGuard, findOrg)이 먼저 id 로 바꿔서 넘긴다.
+        const org = await this.prisma.organization.findUnique({ where: { id: ref.id ?? "" }, select: { id: true, personal: true } });
+        if (!org || org.personal) throw notFound("조직을 찾을 수 없습니다.");
         return [{ type: "ORGANIZATION", id: org.id }, system];
       }
       case "ELECTION_EVENT": {

@@ -10,7 +10,7 @@ import { Clock } from "../common/clock.js";
 import { badRequest, conflict, forbidden, notFound } from "../common/errors.js";
 import { isUniqueViolation, PrismaService, type Tx } from "../common/prisma.service.js";
 import { ELECTION_SCOPE_ROLES, isPermission, ORG_LOCK_KEY, ROLE_PERMISSIONS } from "./permissions.js";
-import { RbacService } from "./rbac.service.js";
+import { looksLikeOrgId, RbacService } from "./rbac.service.js";
 
 export class CreateOrgRequest {
   @ApiPropertyOptional({ example: "house", description: "주소에 쓰는 짧은 이름 (영문 소문자·숫자·-). 보내지 않으면 서버가 정한다" })
@@ -134,6 +134,11 @@ export class AdminController {
   @ApiOkResponse({ type: OrgDto })
   async createOrg(@CurrentUser() user: RequestUser, @Body() body: CreateOrgRequest): Promise<OrgDto> {
     const name = orgName(body.name);
+    // 주소 이름은 단체 id 와 같은 모양이거나 이미 있는 단체의 id 와 같을 수 없다(id 로 부른 요청이 다른 단체로 가지 않게).
+    if (body.slug && (looksLikeOrgId(body.slug) || (await this.prisma.organization.findUnique({ where: { id: body.slug }, select: { id: true } })))) {
+      await this.audit.append({ actorId: user.id, action: "org.create.denied", resourceType: "SYSTEM", detail: { reason: "SLUG_RESERVED" } });
+      throw badRequest("이 주소 이름은 쓸 수 없어요. 다른 이름을 골라 주세요.", "ORG_SLUG_RESERVED");
+    }
     const sysadmin = await this.rbac.can(user.id, "org.create", { type: "SYSTEM", id: null });
 
     // slug 를 서버가 정할 때는 겹치면 다시 뽑는다

@@ -42,7 +42,9 @@ export class AccessGuard implements CanActivate {
 
     const need = this.reflector.getAllAndOverride<PermRequirement | undefined>(PERM_KEY, targets);
     if (need) {
-      const id = need.param ? String(req.params[need.param] ?? "") : null;
+      let id = need.param ? String(req.params[need.param] ?? "") : null;
+      // 단체를 가리키는 경로 변수에는 id 나 주소 이름(slug)이 온다. 권한은 id 로만 따지므로 여기서 id 로 바꾼다(id 가 먼저다).
+      if (need.resourceType === "ORGANIZATION" && id !== null) id = (await this.rbac.findOrg(id)).id;
       await this.rbac.require(user.id, need.perm, { type: need.resourceType, id });
     }
     return true;

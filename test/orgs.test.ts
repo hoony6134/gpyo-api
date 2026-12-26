@@ -63,6 +63,29 @@ describe("단체 만들기와 확인된 단체", () => {
     assert.equal(await ctx.prisma.grant.count({ where: { userId: u.id } }), 1);
   });
 
+  it("주소 이름은 단체 id 와 겹칠 수 없고, id 로 부른 요청은 늘 그 id 의 단체로 간다", async () => {
+    const u = await ctx.login(sid(14));
+    // 남의 단체 id 를 주소 이름으로 등록할 수 없다. id 처럼 생긴 이름도 안 된다.
+    for (const slug of [org.orgId, "c" + "a1".repeat(12)]) {
+      const r = await ctx.call("POST", "/orgs", { token: u.token, body: { name: "하우스연합회", slug } });
+      assert.equal(r.status, 400, slug);
+      assert.equal(r.body.code, "ORG_SLUG_RESERVED");
+    }
+    assert.equal(await ctx.prisma.organization.count({ where: { createdById: u.id } }), 0);
+    assert.equal((await audits("org.create.denied", u.id)).length, 2);
+    // DB 도 막는다
+    await assert.rejects(ctx.prisma.organization.create({ data: { slug: org.orgId, name: "x" } }));
+
+    // 주소 이름으로도 부를 수 있지만 id 가 먼저이고, 권한을 줄 때와 볼 때는 id 만 받는다
+    const groups = (ref: string) => ctx.call("GET", `/orgs/${ref}/groups`, { token: org.orgAdmin.token });
+    assert.equal((await groups(org.orgId)).status, 200);
+    assert.equal((await groups("house")).status, 200);
+    assert.equal((await ctx.call("GET", `/grants?resourceType=ORGANIZATION&resourceId=${org.orgId}`, { token: org.orgAdmin.token })).status, 200);
+    assert.equal((await ctx.call("GET", "/grants?resourceType=ORGANIZATION&resourceId=house", { token: org.orgAdmin.token })).status, 404);
+    const bySlug = await ctx.call("POST", "/grants", { token: org.orgAdmin.token, body: { userId: u.id, role: "ROSTER_MANAGER", resourceType: "ORGANIZATION", resourceId: "house" } });
+    assert.equal(bySlug.status, 404);
+  });
+
   it("한 사람이 만들 수 있는 단체는 10개까지이고, 권한을 회수해도 수는 줄지 않는다", async () => {
     const u = await ctx.login(sid(13));
     const made = await Promise.all(Array.from({ length: 12 }, (_, i) => ctx.call("POST", "/orgs", { token: u.token, body: { name: `단체 ${i}` } })));
