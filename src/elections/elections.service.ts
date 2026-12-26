@@ -733,9 +733,24 @@ export class ElectionsService {
       // 그사이 연장됐으면 방금 읽은 값은 마감 상태가 아니다
       if (cur.closesAt.getTime() !== e.closesAt.getTime() || effectiveStatus(cur, now) !== "CLOSED") return null;
       await tx.election.update({ where: { id: e.id }, data: { closingEntries: head.count, closingHead: head.chainHash, closingRecordedAt: now } });
+      await this.scrubIssuanceOrder(tx, e.id);
       await this.audit.append({ actorId: null, action: "election.closing.record", resourceType: "ELECTION", resourceId: e.id, detail: { entries: head.count, head: head.chainHash } }, tx);
       return { entries: head.count, head: head.chainHash, recordedAt: now };
-    });
+    }, TX_LONG);
+  }
+
+  /**
+   * 마감한 선거의 선거인 행을 학번순으로 한 번에 다시 쓴다. 발급 시각을 날짜까지만 적어도, 투표권을 줄 때마다 행을 고쳐 쓰기 때문에
+   * PostgreSQL 이 행마다 가진 정보(고친 트랜잭션의 번호 xmin, 힙 안의 위치 ctid)와 같은 값끼리의 기본 정렬 순서에 발급 순서가 그대로 남는다.
+   * 지우고 같은 내용을 학번순으로 한 문장에 넣으면 모든 행의 xmin 이 같아지고 위치도 발급 순서와 무관해진다(id 를 포함한 값은 그대로다).
+   * 투표 중의 DB 와 그때 뜬 백업, WAL 에는 순서가 남는다: 이것은 마감 뒤에 남는 자료에서 순서를 지우는 조치다.
+   * 선거인 행을 가리키는 외래 키는 없다. 선거 행을 잠근 트랜잭션 안에서 부른다(발급은 같은 행의 공유 잠금을 기다린다).
+   */
+  private async scrubIssuanceOrder(tx: Tx, electionId: string): Promise<void> {
+    const rows = await tx.electorateEntry.findMany({ where: { electionId }, orderBy: { studentId: "asc" } });
+    if (rows.length === 0) return;
+    await tx.electorateEntry.deleteMany({ where: { electionId } });
+    await tx.electorateEntry.createMany({ data: rows });
   }
 
   /** 키 방식, 선거 공개키, 마감 공고. 공개 범위가 PUBLIC 이면 로그인 없이 볼 수 있다: 위원과 참관인이 서버가 사람마다 다른 값을 주지 않는지 견주는 값이다. */
