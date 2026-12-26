@@ -451,7 +451,7 @@ export class TurnoutResponse {
   @ApiPropertyOptional({ type: String, nullable: true, description: "전체 학생 수의 출처 (명부 없는 선거)" }) electorateNote?: string | null;
   @ApiPropertyOptional({ description: "무효로 표시한 참여자 수 (명부 없는 선거)" }) invalid?: number;
   @ApiPropertyOptional({ description: "유효 참여 수 = voted − invalid (명부 없는 선거). 투표율과 개표 기준은 이 수로 견준다" }) valid?: number;
-  @ApiProperty({ type: Number, nullable: true, description: "투표율(%). '마감 후에만' 설정이면 마감 전에는 null" }) pct!: number | null;
+  @ApiProperty({ type: Number, nullable: true, description: "투표율(%). '마감 후에만' 설정이거나 선거인이 30명 미만이면 마감 전에는 null" }) pct!: number | null;
   @ApiProperty({ type: Number, nullable: true }) quorumPct!: number | null;
   @ApiProperty({ type: Boolean, nullable: true }) quorumMet!: boolean | null;
   @ApiProperty() status!: string;

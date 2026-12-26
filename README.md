@@ -82,7 +82,7 @@ api/index.ts      Vercel 함수 진입점
 - `GET /elections/:id` 의 `election` 은 확정 전에는 `null` 입니다. `me` 에 `trustee: { index, keySubmitted }` 와 `permissions` 를 더했습니다. 초안의 설정은 `GET /elections/:id/admin` 에 있습니다.
 - `POST /groups/:id/versions` 응답에 `versionId`, `changes`, 거부 행의 `message` 를 더했고 `?dryRun=true` 로 미리 볼 수 있습니다. 같은 학번이 두 번 나오면 처음 것만 받습니다.
 - `GET /elections/:id/admin` 은 어느 위원이 복호화를 냈는지 알려 주지 못합니다(투표함만 압니다). 투표함의 표 수와 상태만 전합니다.
-- 투표율: 갱신 주기가 "마감 후에만"(-1)이면 마감 전에는 `pct`, `quorumMet`, `updatedAt` 이 `null` 입니다. 선거인 30명 미만이고 투표율을 공개하는 선거는 실시간(0)으로 확정할 수 없습니다.
+- 투표율: 갱신 주기가 "마감 후에만"(-1)이면 마감 전에는 `pct`, `quorumMet`, `updatedAt` 이 `null` 입니다. 선거인 30명 미만인 선거도 마감 전에는 같습니다(인원수를 빼도 비율만으로 인원수가 드러납니다). 선거인 30명 미만이고 투표율을 공개하는 선거는 실시간(0)으로 확정할 수 없고, 확정한 뒤 명부를 고쳐 30명 아래가 되면 "마감 후에만"으로 바뀝니다.
 - 문항 유형은 하나 고르기(`SINGLE`)와 찬반(`YES_NO`)만 됩니다. 기권은 선택지로 넣습니다.
 - 문턱 방식의 개표 위원 키(실험 기능): 선거의 `keyMode`(`ALL` 기본, `THRESHOLD`)와 `keyThreshold`, 키 절차 `GET/POST /elections/:id/keygen`, `POST /elections/:id/keygen/restart`, 마감 공고 `GET /elections/:id/closing`. 키 절차의 기록은 초안 단계에서 이 서비스가 `Election.keygen` 에 받아 두고(위원이 누구이고 몇 번인지 아는 곳이 여기입니다), 확정할 때 끝난 기록을 `ElectionJson.keygen` 으로 투표함에 등록합니다. 기록의 확인은 모두 gpyo-crypto 의 `dkgAccept` 가 하고, 선거 행을 잠근 트랜잭션 안에서 읽고 씁니다. 서버가 할 수 있는 일과 위원이 확인해야 하는 것은 gpyo-crypto 의 PROTOCOL.md 10절에 있습니다.
 - 공개 범위: 선거의 `visibility`(`PUBLIC` 기본, `MEMBERS`, `ELECTORATE`)와 `PUT /elections/:id/visibility`. 선거 하나를 가리키는 모든 경로(`/elections/:id…`)는 문지기(`src/auth/access.guard.ts`)에서 권한보다 먼저 공개 범위(`src/elections/visibility.ts`)를 지납니다. 볼 수 없는 선거는 없는 선거와 똑같은 404 로, 로그인하면 볼 수 있는 선거는 401 로 답합니다. 투표함의 공개 게시판은 이 서비스 밖에 있어 막지 못합니다. 투표함 주소와 선거 정의를 공개 범위 밖의 사람에게 주지 않을 뿐입니다.

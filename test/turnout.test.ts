@@ -114,13 +114,22 @@ describe("투표율 페이지", () => {
     }
   });
 
-  it("선거인 30명 미만: 인원수 없이 비율만", async () => {
-    const { path, election } = await open({ count: 29, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 10 });
+  it("선거인 30명 미만: 마감 전에는 인원수도 비율도 알리지 않는다 (비율만으로 인원수가 드러난다)", async () => {
+    const { path, election, d } = await open({ count: 29, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 10, rules: { revote: false, quorum: { enabled: true, turnoutPct: 3 } } });
     await vote(election, 1);
     const r = await ctx.call("GET", path);
     assert.equal(r.status, 200);
     assert.ok(!("electorate" in r.body) && !("voted" in r.body));
-    assert.equal(r.body.pct, 3.4);
+    assert.deepEqual({ pct: r.body.pct, quorumMet: r.body.quorumMet, updatedAt: r.body.updatedAt, quorumPct: r.body.quorumPct }, { pct: null, quorumMet: null, updatedAt: null, quorumPct: 3 });
+    // 마감한 뒤에는 비율을 알린다
+    ctx.clock.set(new Date((await ctx.prisma.election.findUniqueOrThrow({ where: { id: d.electionId } })).closesAt.getTime() + 1000));
+    try {
+      const done = await ctx.call("GET", path);
+      assert.deepEqual({ pct: done.body.pct, quorumMet: done.body.quorumMet }, { pct: 3.4, quorumMet: true });
+      assert.ok(!("electorate" in done.body) && !("voted" in done.body));
+    } finally {
+      ctx.clock.set(new Date());
+    }
 
     const thirty = await open({ count: 30, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 10 });
     const r30 = await ctx.call("GET", thirty.path);
@@ -134,6 +143,31 @@ describe("투표율 페이지", () => {
     // 공개하지 않는 선거라면 상관없다
     assert.equal((await ctx.call("PATCH", `/elections/${d.electionId}`, { token: org.orgAdmin.token, body: { turnoutVisibility: "NONE" } })).status, 200);
     assert.equal((await ctx.call("POST", `/elections/${d.electionId}/freeze`, { token: org.orgAdmin.token })).status, 200);
+  });
+
+  it("확정한 뒤 명부가 30명 아래로 줄면 실시간 공개가 '마감 후에만'으로 바뀐다", async () => {
+    const d = await setupDraft(ctx, org, { count: 30, trustees: 2, opensInMs: HOUR, durationMs: 10 * HOUR, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0 });
+    const election = await freeze(ctx, org, d);
+    const t = org.orgAdmin.token;
+    const E = `/elections/${d.electionId}`;
+    const entry = await ctx.prisma.electorateEntry.findFirstOrThrow({ where: { electionId: d.electionId, studentId: sid(30) } });
+    const removed = await ctx.call("POST", `${E}/electorate`, { token: t, body: { op: "REMOVE", entryId: entry.id, reason: "명부 정정" } });
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+    assert.equal((await ctx.call("GET", `${E}/admin`, { token: t })).body.turnoutRefreshMin, -1);
+    const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: "electorate.remove", resourceId: d.electionId } });
+    assert.deepEqual({ to: (log.detail as Record<string, unknown>).turnoutRefreshMin, from: (log.detail as Record<string, unknown>).turnoutRefreshMinBefore }, { to: -1, from: 0 });
+
+    ctx.clock.set(new Date(Date.now() + 2 * HOUR));
+    try {
+      const seen: unknown[] = [];
+      for (const n of [1, 2]) {
+        await vote(election, n);
+        seen.push((await ctx.call("GET", `${E}/turnout`)).body.pct);
+      }
+      assert.deepEqual(seen, [null, null], "투표할 때마다 오르는 비율이 보이지 않는다");
+    } finally {
+      ctx.clock.set(new Date());
+    }
   });
 
   it("확정 전(초안)에는 투표율 페이지가 없다", async () => {

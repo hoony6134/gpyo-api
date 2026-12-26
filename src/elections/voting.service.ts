@@ -267,9 +267,11 @@ export class VotingService {
     const openMode = e.electorateMode === "OPEN";
 
     const extensions = await this.prisma.extension.count({ where: { electionId } });
-    // "마감 후에만": 마감 전에는 선거인 수만 알려 준다
-    const hidden = e.turnoutRefreshMin < 0 && !closed;
     const small = s.electorate < SMALL_ELECTORATE;
+    // "마감 후에만": 마감 전에는 선거인 수만 알려 준다.
+    // 선거인이 적은 선거도 마감 전에는 같은 방식으로 감춘다: 인원수를 빼도 투표율(%)이 한 표마다 1/선거인 수씩 올라
+    // 선거인 수와 투표한 사람 수가 그대로 드러나고, 누가 방금 투표했는지 지켜볼 수 있기 때문이다.
+    const hidden = (e.turnoutRefreshMin < 0 || small) && !closed;
     const q = hidden ? { quorumPct: quorumOf(e.rules as Rules, s.electorate, 0).quorumPct, quorumMet: null } : quorumOf(e.rules as Rules, s.electorate, valid);
     // 마일스톤: 투표율을 감추는 동안에는 도달 여부도 알리지 않고, 인원수를 감추는 선거에서는 남은 사람 수를 알리지 않는다
     const milestones = milestoneProgress(milestonesOf(e.rules as Rules), s.electorate, valid).map((m) => ({

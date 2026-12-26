@@ -8,6 +8,7 @@ import { ApiError, badRequest, conflict, forbidden, notFound, unprocessable } fr
 import { PrismaService, type Tx } from "../common/prisma.service.js";
 import { RbacService } from "../rbac/rbac.service.js";
 import { contentHash } from "../rosters/roster-parser.js";
+import { SMALL_ELECTORATE } from "./elections.service.js";
 import { approvalsBeyondProposer, effectiveStatus, type Rules } from "./status.js";
 
 /** 투표 시작 전에 선거인 명부에 할 수 있는 일 */
@@ -244,16 +245,20 @@ export class ElectorateService {
     const frozen = e.status === "FROZEN";
     // 명부 해시는 확정할 때 처음 공개한다. 그 뒤 투표 시작 전에 명부를 고치면 고친 명부의 해시로 바꾸고, 앞뒤 값을 감사 로그에 남긴다.
     const rosterHash = frozen ? contentHash(rows) : null;
+    // 확정할 때의 규칙(선거인이 적으면 실시간 투표율을 공개하지 않는다)을 명부를 고친 뒤에도 지킨다:
+    // 고친 명부가 그 수에 못 미치면 투표율 갱신을 '마감 후에만'으로 바꾸고 감사 로그에 남긴다.
+    const tooSmall = frozen && rows.length < SMALL_ELECTORATE && e.turnoutVisibility !== "NONE" && e.turnoutRefreshMin === 0;
     await tx.election.update({
       where: { id: electionId },
-      data: { ...patch, rosterHash, electorateEmpty: frozen && rows.length === 0, electorateTakenAt: e.electorateTakenAt ?? now },
+      data: { ...patch, rosterHash, electorateEmpty: frozen && rows.length === 0, electorateTakenAt: e.electorateTakenAt ?? now, ...(tooSmall ? { turnoutRefreshMin: -1 } : {}) },
     });
     await tx.turnoutSnapshot.updateMany({ where: { electionId }, data: { electorate: rows.length } });
     await log(`electorate.${c.op.toLowerCase()}`, {
       ...detail, before, after: rows.length,
       ...(frozen ? { previousRosterHash: e.rosterHash, rosterHash } : {}),
+      ...(tooSmall ? { turnoutRefreshMin: -1, turnoutRefreshMinBefore: 0 } : {}),
     });
-    return { electorate: rows.length, ...(frozen ? { rosterHash } : {}) };
+    return { electorate: rows.length, ...(frozen ? { rosterHash } : {}), ...(tooSmall ? { turnoutRefreshMin: -1 } : {}) };
   }
 
   // ── 보기 ──

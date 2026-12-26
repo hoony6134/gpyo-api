@@ -274,7 +274,8 @@ describe("투표율 마일스톤", () => {
     });
     await freeze(ctx, org, small);
     const a = await ctx.call("GET", `/elections/${small.electionId}/turnout`);
-    assert.deepEqual(a.body.milestones, [{ percent: 50, reached: false }]);
+    // 선거인이 적은 선거는 마감 전에는 비율과 함께 도달 여부도 알리지 않는다
+    assert.deepEqual(a.body.milestones, [{ percent: 50, reached: null }]);
     assert.equal(a.body.quorumPct, 30);
 
     const hidden = await setupDraft(ctx, org, {
