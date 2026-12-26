@@ -52,7 +52,14 @@ export class AuthService {
         audience: oidc.audience,
         algorithms: ["RS256", "ES256", "PS256", "EdDSA"],
         currentDate: this.clock.now(),
+        // 만료 시각·발급 시각이 없는 토큰은 받지 않는다(jose 는 exp 가 있을 때만 만료를 본다).
+        requiredClaims: ["exp", "iat", "sub"],
+        // 방금 로그인해서 받은 토큰만 받는다: 새어 나간 토큰을 나중에 다시 쓰는 것을 줄인다.
+        maxTokenAge: oidc.maxTokenAgeSec,
       });
+      // 대상이 여럿인 토큰은 우리 클라이언트에게 발급된 것(azp)이어야 하고, azp 가 있으면 우리 클라이언트여야 한다 (OIDC Core 3.1.3.7).
+      const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+      if ((audiences.length > 1 || payload.azp !== undefined) && payload.azp !== oidc.audience) throw new Error("azp");
       claims = payload;
     } catch {
       throw new ApiError(401, "INVALID_ID_TOKEN", "로그인 정보를 확인할 수 없습니다. 다시 로그인해 주세요.");

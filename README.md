@@ -31,6 +31,7 @@ OpenAPI 문서는 `GET /v1/docs-json` 입니다(웹 앱이 이 문서로 타입�
 | `WEB_ORIGIN` | CORS 로 허용할 출처(gpyo-web). 쉼표로 여러 개 |
 | `AUTH_MODE` | `oidc`(기본) 또는 `dev`. `dev` 일 때만 `POST /v1/auth/dev-login` 이 열립니다. 운영에서는 `oidc` |
 | `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL` | 인포팀 계정의 발급자, 클라이언트 id, JWKS 주소 |
+| `OIDC_MAX_TOKEN_AGE_SEC` | ID 토큰이 발급된 뒤 이 시간(초) 안에 온 것만 받습니다. 기본 600. `exp`·`iat` 가 없는 토큰은 받지 않습니다 |
 | `OIDC_STUDENT_ID_CLAIM`, `OIDC_STUDENT_ID_VERIFIED_CLAIM`, `OIDC_NAME_CLAIM`, `OIDC_EMAIL_CLAIM` | ID 토큰의 클레임 이름. 기본 `student_id`, `is_student_id_verified`, `name`, `email` |
 | `OIDC_EMAIL_DOMAINS` | 이메일 클레임이 속해야 하는 학생 메일 도메인(쉼표로 여러 개). 기본 `gm.gist.ac.kr`. 주소 전체를 엄격한 형식으로 확인합니다. `*` 이면 확인하지 않습니다 |
 | `SESSION_SECRET` | 세션 JWT(HS256) 서명 비밀값, 32자 이상 |

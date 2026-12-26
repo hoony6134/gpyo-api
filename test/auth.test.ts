@@ -76,7 +76,10 @@ describe("OIDC ID 토큰 검증 (로컬 JWKS)", () => {
   let jwks: Server;
   let issuer: string;
   const audience = "gpyo-web-client";
-  let sign: (claims: Record<string, unknown>, o?: { key?: webcrypto.CryptoKey; aud?: string; iss?: string; exp?: string }) => Promise<string>;
+  let sign: (
+    claims: Record<string, unknown>,
+    o?: { key?: webcrypto.CryptoKey; aud?: string | string[]; iss?: string; exp?: string | null; iat?: number | null },
+  ) => Promise<string>;
   let otherKey: webcrypto.CryptoKey;
 
   before(async () => {
@@ -89,14 +92,12 @@ describe("OIDC ID 토큰 검증 (로컬 JWKS)", () => {
     });
     await new Promise<void>((r) => jwks.listen(0, "127.0.0.1", r));
     issuer = `http://127.0.0.1:${(jwks.address() as AddressInfo).port}`;
-    sign = (claims, o = {}) =>
-      new SignJWT(claims)
-        .setProtectedHeader({ alg: "RS256", kid: "k1" })
-        .setIssuer(o.iss ?? issuer)
-        .setAudience(o.aud ?? audience)
-        .setIssuedAt()
-        .setExpirationTime(o.exp ?? "5m")
-        .sign(o.key ?? kp.privateKey);
+    sign = (claims, o = {}) => {
+      const jwt = new SignJWT(claims).setProtectedHeader({ alg: "RS256", kid: "k1" }).setIssuer(o.iss ?? issuer).setAudience(o.aud ?? audience);
+      if (o.iat !== null) jwt.setIssuedAt(o.iat);
+      if (o.exp !== null) jwt.setExpirationTime(o.exp ?? "5m");
+      return jwt.sign(o.key ?? kp.privateKey);
+    };
     ctx = await startApp({
       env: {
         AUTH_MODE: "oidc", OIDC_ISSUER: issuer, OIDC_AUDIENCE: audience, OIDC_JWKS_URL: `${issuer}/jwks`,
@@ -134,6 +135,40 @@ describe("OIDC ID 토큰 검증 (로컬 JWKS)", () => {
       assert.equal(r.status, 401);
       assert.equal(r.body.code, "INVALID_ID_TOKEN");
     }
+  });
+
+  it("만료·발급 시각이 없거나 발급된 지 오래된 토큰은 받지 않는다", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const cases = [
+      await sign({ ...good, sub: "age-1" }, { exp: null }),
+      await sign({ ...good, sub: "age-2" }, { iat: null }),
+      await sign({ ...good, sub: "age-3" }, { iat: now - 601, exp: "1h" }),
+      await sign({ ...good, sub: "age-4" }, { iat: now - 30 * 86400, exp: "1h" }),
+    ];
+    for (const idToken of cases) {
+      const r = await ctx.call("POST", "/auth/session", { body: { idToken } });
+      assert.equal(r.status, 401);
+      assert.equal(r.body.code, "INVALID_ID_TOKEN");
+    }
+    assert.equal(await ctx.prisma.user.count({ where: { sub: { startsWith: "age-" } } }), 0);
+    const fresh = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "age-ok", sid: sid(70) }, { iat: now - 300, exp: "1h" }) } });
+    assert.equal(fresh.status, 200);
+  });
+
+  it("대상이 여럿이면 azp 가 우리 클라이언트여야 하고, azp 가 있으면 우리 클라이언트여야 한다", async () => {
+    const both = [audience, "another-client"];
+    const bad = [
+      await sign({ ...good, sub: "azp-1" }, { aud: both }),
+      await sign({ ...good, sub: "azp-2", azp: "another-client" }, { aud: both }),
+      await sign({ ...good, sub: "azp-3", azp: "another-client" }),
+    ];
+    for (const idToken of bad) {
+      const r = await ctx.call("POST", "/auth/session", { body: { idToken } });
+      assert.equal(r.status, 401);
+      assert.equal(r.body.code, "INVALID_ID_TOKEN");
+    }
+    const ok = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "azp-ok", sid: sid(71), azp: audience }, { aud: both }) } });
+    assert.equal(ok.status, 200);
   });
 
   it("alg=none 과 HS256 토큰은 받지 않는다", async () => {

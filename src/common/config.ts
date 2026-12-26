@@ -9,6 +9,8 @@ export class AppConfig {
     issuer: string;
     audience: string;
     jwksUrl: string;
+    /** ID 토큰이 발급된 뒤 이 시간(초)이 지나면 받지 않는다 */
+    maxTokenAgeSec: number;
     studentIdClaim: string;
     studentIdVerifiedClaim: string;
     nameClaim: string;
@@ -82,12 +84,14 @@ export function loadConfig(env: Env = process.env): AppConfig {
       issuer: required(env, "OIDC_ISSUER"),
       audience: required(env, "OIDC_AUDIENCE"),
       jwksUrl: required(env, "OIDC_JWKS_URL"),
+      maxTokenAgeSec: Number(env.OIDC_MAX_TOKEN_AGE_SEC ?? 600),
       studentIdClaim: env.OIDC_STUDENT_ID_CLAIM?.trim() || "student_id",
       studentIdVerifiedClaim: env.OIDC_STUDENT_ID_VERIFIED_CLAIM?.trim() || "is_student_id_verified",
       nameClaim: env.OIDC_NAME_CLAIM?.trim() || "name",
       emailClaim: env.OIDC_EMAIL_CLAIM?.trim() || "email",
       emailPattern: emailPatternOf(env),
     };
+    if (!Number.isFinite(c.oidc.maxTokenAgeSec) || c.oidc.maxTokenAgeSec <= 0) throw new Error("OIDC_MAX_TOKEN_AGE_SEC: 양수여야 합니다");
   } else {
     c.oidc = null;
   }
