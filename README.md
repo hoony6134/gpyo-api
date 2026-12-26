@@ -39,6 +39,7 @@ OpenAPI 문서는 `GET /v1/docs-json` 입니다(웹 앱이 이 문서로 타입�
 | `SESSION_TTL_MIN` | 세션 유효 시간(분). 기본 720 |
 | `SYSTEM_ADMIN_SUBS` | 처음 로그인할 때 시스템 관리자가 되는 OIDC `sub` (쉼표로 구분) |
 | `UNDERGRAD_REGEX` | 학부생 학번 형식. 기본 `^20\d{2}5\d{3}$` |
+| `ROSTER_EMAIL_STRICT` | 선거인 명부의 메일과 로그인한 계정의 메일을 견줄지. `off`(기본): 견주지 않음 / `match`: 명부에 메일이 적힌 선거인은 계정의 메일이 같아야 투표권을 받음 / `require`: 명부에 메일이 없는 선거인도 받지 않음(메일 열이 없는 명단으로는 아무도 투표할 수 없습니다) |
 | `ISSUER_KEK` | 선거별 RSA 발급 키의 비밀값을 감싸는 AES-256-GCM 키. 16진 64자 |
 | `BOX_URL`, `BOX_PUBLIC_URL` | 투표함 주소(이 서비스가 부르는 주소 / 브라우저에 알려 주는 주소) |
 | `BOX_SIGNING_KEY` | 투표함 내부 호출 서명용 Ed25519 비밀키. 16진 64자. `npm run box-key` 로 키 쌍을 만들고 공개키를 gpyo-box 의 `API_VERIFY_KEY` 에 넣습니다 |

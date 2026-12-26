@@ -23,6 +23,21 @@ export class AppConfig {
   /** 처음 로그인할 때 SYSTEM_ADMIN 을 받는 OIDC sub */
   systemAdminSubs!: Set<string>;
   undergradRegex!: RegExp;
+  /**
+   * 명부의 메일과 로그인한 계정의 메일을 견줄지. off: 견주지 않는다 / match: 명부에 메일이 적힌 선거인은 같아야 한다 /
+   * require: 명부에 메일이 없는 선거인도 받지 않는다
+   */
+  rosterEmailStrict!: "off" | "match" | "require";
+
+  /**
+   * 엄격 모드(ROSTER_EMAIL_STRICT)에서 이 선거인을 받는가. 선거인은 학번으로 찾지만, 학번은 로그인 서비스가 알려 주는 값 하나에 달려 있다.
+   * 명부에 메일이 함께 있으면 로그인한 계정의 메일도 같아야 받는다: 학번만 맞춰서는 남의 몫을 받을 수 없게 된다.
+   */
+  rosterEmailAccepts(rosterEmail: string | null, accountEmail: string): boolean {
+    if (this.rosterEmailStrict === "off") return true;
+    if (!rosterEmail) return this.rosterEmailStrict === "match";
+    return rosterEmail.trim().toLowerCase() === accountEmail.trim().toLowerCase();
+  }
   /** 발급 키 비밀 지수를 감싸는 AES-256-GCM 키 (32바이트) */
   issuerKek!: Uint8Array;
   /** gpyo-api 가 투표함을 부를 때 쓰는 주소 */
@@ -117,6 +132,9 @@ export function loadConfig(env: Env = process.env): AppConfig {
 
   c.systemAdminSubs = new Set((env.SYSTEM_ADMIN_SUBS ?? "").split(",").map((s) => s.trim()).filter(Boolean));
   c.undergradRegex = new RegExp(env.UNDERGRAD_REGEX?.trim() || "^20\\d{2}5\\d{3}$");
+  const strict = env.ROSTER_EMAIL_STRICT?.trim() || "off";
+  if (strict !== "off" && strict !== "match" && strict !== "require") throw new Error("ROSTER_EMAIL_STRICT: off, match, require 중 하나여야 합니다");
+  c.rosterEmailStrict = strict;
 
   c.issuerKek = hexBytes(env, "ISSUER_KEK", 32);
   c.boxUrl = stripSlash(required(env, "BOX_URL"));

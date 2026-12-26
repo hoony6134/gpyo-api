@@ -226,7 +226,7 @@ export type Draft = {
 };
 
 export type ElectionOpts = {
-  members?: { studentId: string; name: string; category?: string }[];
+  members?: { studentId: string; name: string; email?: string; category?: string }[];
   count?: number;
   trustees?: number;
   rules?: Record<string, unknown>;

@@ -69,6 +69,11 @@ export class VotingService {
       await deny("NOT_ELIGIBLE", true);
       throw forbidden(openMode ? "학번이 인증된 계정만 참여할 수 있습니다." : "이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
     }
+    // 엄격 모드(ROSTER_EMAIL_STRICT): 명부에 적힌 메일과 로그인한 계정의 메일이 같아야 한다
+    if (entry && entry.source !== "LOGIN" && !this.config.rosterEmailAccepts(entry.email, user.email)) {
+      await deny("ROSTER_EMAIL_MISMATCH", true);
+      throw forbidden("선거인 명부에 적힌 메일 주소와 로그인한 계정의 메일 주소가 다릅니다. 선거 관리자에게 문의해 주세요.", "NOT_ELIGIBLE");
+    }
     const now = this.clock.now();
     if (effectiveStatus(e, now) !== "OPEN") {
       await deny("NOT_OPEN", false);
@@ -167,6 +172,11 @@ export class VotingService {
     if (!studentId || (!openMode && !found) || found?.ineligibleAt) {
       await deny("NOT_ELIGIBLE");
       throw forbidden(openMode ? "학번이 인증된 계정만 참여할 수 있습니다." : "이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
+    }
+    // 엄격 모드(ROSTER_EMAIL_STRICT): 명부에 적힌 메일과 로그인한 계정의 메일이 같아야 한다
+    if (found && found.source !== "LOGIN" && !this.config.rosterEmailAccepts(found.email, user.email)) {
+      await deny("ROSTER_EMAIL_MISMATCH");
+      throw forbidden("선거인 명부에 적힌 메일 주소와 로그인한 계정의 메일 주소가 다릅니다. 선거 관리자에게 문의해 주세요.", "NOT_ELIGIBLE");
     }
     if (e.ballotType !== "OPEN") throw badRequest("비밀투표는 투표함으로 표를 냅니다.", "NOT_OPEN_BALLOT");
     const now = this.clock.now();
