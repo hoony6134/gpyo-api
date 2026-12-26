@@ -302,6 +302,15 @@ export class ClosingDto {
   @ApiProperty({ description: "마감한 게시판의 기록 수 (재투표를 포함한, 받은 표의 줄 수)" }) entries!: number;
   @ApiProperty({ description: "마감한 게시판의 마지막 체인 해시 (기록이 없으면 체인의 시작값)" }) head!: string;
   @ApiProperty({ format: "date-time", description: "투표함에서 이 값을 읽어 적은 시각" }) recordedAt!: Date;
+  @ApiProperty({ type: Number, nullable: true, description: "그때 이 서비스가 발급한 투표권 수. 기록 수가 이보다 크게 모자라면 공고를 적지 않는다(closingBlocked). 이 값을 두기 전에 적은 공고면 null" }) issued!: number | null;
+}
+
+export class ClosingBlockDto {
+  @ApiProperty({ enum: ["BOARD_SHORT", "BOARD_REWRITTEN"], description: "BOARD_SHORT: 게시판의 기록 수가 발급한 투표권 수보다 오차 한도를 넘게 모자란다. BOARD_REWRITTEN: 투표 중에 본 게시판과 이어지지 않는다" }) code!: string;
+  @ApiProperty({ description: "투표함이 답한 기록 수" }) entries!: number;
+  @ApiProperty({ description: "이 서비스가 발급한 투표권 수" }) issued!: number;
+  @ApiProperty({ description: "받아들이는 오차의 건수 (rules.errorLimitPct)" }) allowed!: number;
+  @ApiProperty({ type: Number, nullable: true, description: "앞서 이 서비스가 본 가장 큰 기록 수. 본 적이 없으면 null" }) observedEntries!: number | null;
 }
 
 export class TrusteeKeyDto {
@@ -317,6 +326,7 @@ export class ClosingResponse {
   @ApiProperty({ type: KeyModeDto, nullable: true, description: "개표 위원 키의 방식과 위원 수. 기명투표면 null" }) keyMode!: KeyModeDto | null;
   @ApiProperty({ type: String, nullable: true, description: "선거 공개키 (16진)" }) publicKey!: string | null;
   @ApiProperty({ type: ClosingDto, nullable: true, description: "마감 공고. 투표가 끝나기 전이거나 투표함에서 아직 읽지 못했으면 null" }) closing!: ClosingDto | null;
+  @ApiProperty({ type: ClosingBlockDto, nullable: true, description: "마감 공고를 적지 못한 이유. 이 값이 있으면 개표 위원은 복호화하지 않는다" }) closingBlocked!: ClosingBlockDto | null;
   @ApiProperty({ type: String, nullable: true, description: "선거 정의의 지문 = SHA-256('gpyo/election|' + 키를 정렬한 ElectionJson). 기명투표면 null" }) electionFingerprint!: string | null;
   @ApiProperty({ type: [TrusteeKeyDto], description: "개표 위원의 번호와 키 지문 (이름 없음). 기명투표면 빈 배열" }) trustees!: TrusteeKeyDto[];
 }
@@ -518,6 +528,7 @@ export class ElectionAdminView {
   @ApiProperty({ type: KeygenSummaryDto, nullable: true, description: "문턱 방식의 키 절차 진행 상태. 전원 방식이거나 아직 시작할 수 없는 설정(위원이 필요한 수보다 적음)이면 null" }) keygen!: KeygenSummaryDto | null;
   @ApiProperty({ type: Number, nullable: true, description: "개표에 필요한 부분 복호화 수. 전원 방식은 위원 수, 문턱 방식은 threshold. 기명투표면 null" }) decryptionsRequired!: number | null;
   @ApiProperty({ type: ClosingDto, nullable: true, description: "마감 공고" }) closing!: ClosingDto | null;
+  @ApiProperty({ type: ClosingBlockDto, nullable: true, description: "마감 공고를 적지 못한 이유" }) closingBlocked!: ClosingBlockDto | null;
 }
 
 export class ResultResponse {

@@ -26,12 +26,28 @@ export type Rules = {
   extension?: { enabled?: boolean; max?: number; maxMinutes?: number };
   /** 기권 선택지를 두었는지. 당선·가결 판정에서 기권을 유효 투표에서 뺀다 */
   abstain?: boolean;
+  /**
+   * 오차 한도(%): 오차 = (발급 − 표) + 재발급 + 무자격 이 선거인 수의 이 비율을 넘으면 마감 공고를 적지 않고 개표하지 않는다.
+   * 적지 않으면 DEFAULT_ERROR_LIMIT_PCT. 한 건의 오차는 선거인 수와 무관하게 받아들인다(errorAllowance).
+   */
+  errorLimitPct?: number;
   /** 투표자 명단 추출. whileOpen 이면 투표 중에도 뽑을 수 있다(기본은 마감 후에만) */
   voterList?: { enabled?: boolean; whileOpen?: boolean };
   /** 투표율 마일스톤. 보여 주기만 하고 개표를 막지 않는다 */
   milestones?: unknown;
   [k: string]: unknown;
 };
+
+export const DEFAULT_ERROR_LIMIT_PCT = 10;
+
+/**
+ * 받아들이는 오차의 건수. 발급한 투표권보다 게시판의 표가 이보다 더 모자라면 게시판에서 표가 빠졌다고 보고 멈춘다.
+ * 투표권을 받고 표를 내지 않은 사람이 한 명 있는 것만으로 작은 선거가 멈추지 않도록 한 건은 언제나 받아들인다.
+ */
+export function errorAllowance(rules: Rules, electorate: number): number {
+  const pct = typeof rules.errorLimitPct === "number" && rules.errorLimitPct >= 0 ? Math.min(rules.errorLimitPct, 100) : DEFAULT_ERROR_LIMIT_PCT;
+  return Math.max(1, Math.floor((pct * electorate) / 100));
+}
 
 /** 개표 기준 충족 여부. 기준이 없으면 null. 부동소수 오차를 피하려고 정수로 비교한다. */
 export function quorumOf(rules: Rules, electorate: number, voted: number): { quorumPct: number | null; quorumMet: boolean | null } {

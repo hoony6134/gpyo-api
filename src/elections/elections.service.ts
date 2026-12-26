@@ -4,7 +4,7 @@ import { type Election, type ElectionVisibility, Prisma } from "@prisma/client";
 import { electionKey, type ElectionJson, keyMode, ristretto, scheme, token as blindToken, trusteeCtx } from "gpyo-crypto";
 import { AuditService } from "../audit/audit.service.js";
 import type { RequestUser } from "../auth/decorators.js";
-import { BoxClient } from "../box/box-client.js";
+import { BoxClient, type BoxHead } from "../box/box-client.js";
 import { canonicalJson, sha256Hex } from "../common/canonical.js";
 import { Clock } from "../common/clock.js";
 import { AppConfig } from "../common/config.js";
@@ -14,7 +14,7 @@ import { ELECTION_MANAGE_PERMISSIONS, ORG_LOCK_KEY, type Permission } from "../r
 import { grantAllows, RbacService } from "../rbac/rbac.service.js";
 import { contentHash } from "../rosters/roster-parser.js";
 import type {
-  ClosingDto, ClosingResponse, ContestInput, CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, ElectionOrgDto, KeyModeDto, PatchElectionRequest, TrusteeKeyDto,
+  ClosingBlockDto, ClosingDto, ClosingResponse, ContestInput, CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, ElectionOrgDto, KeyModeDto, PatchElectionRequest, TrusteeKeyDto,
   TrusteeKeyRequest,
 } from "./dto.js";
 import { sealIssuerSecret } from "./issuer-key.js";
@@ -25,7 +25,7 @@ import { openRosterHash, turnoutCounts } from "./open-electorate.js";
 import { WIN_RULE_KINDS, WIN_SUBJECTS } from "./outcome.js";
 import { checkBallotSize, contestJson, orderedContest, rankedSettings } from "./ranked.js";
 import { VISIBILITY_SETTLED, VISIBILITY_WIDTH } from "./visibility.js";
-import { APPROVAL_KINDS, effectiveStatus, MAX_APPROVERS, parseMilestones, quorumOf, type Rules } from "./status.js";
+import { APPROVAL_KINDS, effectiveStatus, errorAllowance, MAX_APPROVERS, parseMilestones, quorumOf, type Rules } from "./status.js";
 
 /** 선거인이 이보다 적으면 실시간 투표율을 고를 수 없고, 투표율 페이지에서 인원수를 감춘다 (DESIGN 8.7). */
 export const SMALL_ELECTORATE = 30;
@@ -44,6 +44,8 @@ export const electionFingerprint = (election: ElectionJson): string => sha256Hex
 
 /** 위원 키의 지문: SHA-256("gpyo/trustee-key|" + 공개키 16진). 위원이 자기 기기에 보이는 값과 견준다. */
 export const trusteeKeyFingerprint = (publicKey: string): string => sha256Hex("gpyo/trustee-key|" + publicKey);
+
+const closingDto = (e: Election): ClosingDto => ({ entries: e.closingEntries!, head: e.closingHead!, recordedAt: e.closingRecordedAt!, issued: e.closingIssued });
 
 const S = scheme(ristretto);
 const TX_LONG = { timeout: 60_000, maxWait: 15_000 };
@@ -715,28 +717,83 @@ export class ElectionsService {
   }
 
   /**
-   * 마감 공고: 투표가 끝난 뒤의 게시판 기록 수와 마지막 체인 해시. 처음 물을 때 투표함에서 읽어 적어 두고, 그 뒤로는 적어 둔 값을 준다.
+   * 마감 공고: 투표가 끝난 뒤의 게시판 기록 수와 마지막 체인 해시, 그리고 이 서비스가 발급한 투표권 수.
+   * 처음 물을 때 투표함에서 읽어 적어 두고, 그 뒤로는 적어 둔 값을 준다.
    * 개표 위원은 복호화하기 전에 받은 게시판이 이 값과 같은지 견준다 (PROTOCOL.md 10.2절). 이 값도 서버가 주는 값이므로,
    * 위원들은 화면에 보이는 값을 서로, 그리고 공고와 견줘야 한다.
+   *
+   * 투표함이 답한 값을 그대로 옮겨 적지 않는다. 이 서비스만 아는 것과 견줘서 어긋나면 적지 않는다(boardProblem):
+   * 발급한 투표권 수보다 기록 수가 오차 한도를 넘게 모자라거나, 투표 중에 본 게시판과 이어지지 않을 때다.
    */
   async closingOf(e: Election): Promise<ClosingDto | null> {
     if (e.ballotType !== "SECRET" || e.frozenAt === null) return null;
-    if (e.closingRecordedAt && e.closingHead !== null && e.closingEntries !== null) return { entries: e.closingEntries, head: e.closingHead, recordedAt: e.closingRecordedAt };
+    if (e.closingRecordedAt && e.closingHead !== null && e.closingEntries !== null) return closingDto(e);
     if (effectiveStatus(e, this.clock.now()) !== "CLOSED") return null;
     const head = await this.box.getHead(e.id).catch(() => null);
     // 투표함도 끝났다고 답한 뒤의 값만 적는다 (두 서비스의 시계가 조금 다를 수 있다)
     if (!head || (head.status !== "CLOSED" && head.status !== "TALLIED")) return null;
     return this.prisma.$transaction(async (tx) => {
       const cur = await this.lock(tx, e.id);
-      if (cur.closingRecordedAt && cur.closingHead !== null && cur.closingEntries !== null) return { entries: cur.closingEntries, head: cur.closingHead, recordedAt: cur.closingRecordedAt };
+      if (cur.closingRecordedAt && cur.closingHead !== null && cur.closingEntries !== null) return closingDto(cur);
       const now = this.clock.now();
       // 그사이 연장됐으면 방금 읽은 값은 마감 상태가 아니다
       if (cur.closesAt.getTime() !== e.closesAt.getTime() || effectiveStatus(cur, now) !== "CLOSED") return null;
-      await tx.election.update({ where: { id: e.id }, data: { closingEntries: head.count, closingHead: head.chainHash, closingRecordedAt: now } });
+      const problem = await this.boardProblem(tx, cur, head);
+      if (problem) {
+        // 같은 이유를 볼 때마다 적지는 않는다
+        const detail = { code: problem.code, entries: problem.entries, issued: problem.issued, allowed: problem.allowed, observedEntries: problem.observedEntries, head: head.chainHash };
+        const last = await tx.auditLog.findFirst({ where: { action: "election.closing.refused", resourceId: e.id }, orderBy: { seq: "desc" }, select: { detail: true } });
+        if (canonicalJson(last?.detail ?? null) !== canonicalJson(detail)) {
+          await this.audit.append({ actorId: null, action: "election.closing.refused", resourceType: "ELECTION", resourceId: e.id, detail }, tx);
+        }
+        return null;
+      }
+      const { issued } = await turnoutCounts(tx, cur);
+      await tx.election.update({ where: { id: e.id }, data: { closingEntries: head.count, closingHead: head.chainHash, closingRecordedAt: now, closingIssued: issued } });
       await this.scrubIssuanceOrder(tx, e.id);
-      await this.audit.append({ actorId: null, action: "election.closing.record", resourceType: "ELECTION", resourceId: e.id, detail: { entries: head.count, head: head.chainHash } }, tx);
-      return { entries: head.count, head: head.chainHash, recordedAt: now };
+      await this.audit.append({ actorId: null, action: "election.closing.record", resourceType: "ELECTION", resourceId: e.id, detail: { entries: head.count, head: head.chainHash, issued } }, tx);
+      return { entries: head.count, head: head.chainHash, recordedAt: now, issued };
     }, TX_LONG);
+  }
+
+  /**
+   * 투표함이 답한 게시판의 머리가 이 서비스가 아는 것과 어긋나는가. 어긋나지 않으면 null.
+   * - BOARD_REWRITTEN: 앞서 본 것보다 기록이 줄었거나, 같은 기록 수인데 체인 해시가 다르다(게시판은 덧붙이기만 한다).
+   * - BOARD_SHORT: 발급한 투표권 수보다 기록 수가 받아들이는 오차(rules.errorLimitPct)를 넘게 모자란다.
+   *   재투표를 허용한 선거에서는 기록 수에 다시 낸 표가 들어 있어 이 비교가 느슨하다. 개표 때 유효한 표 수로 한 번 더 본다.
+   */
+  private async boardProblem(db: Tx | PrismaService, e: Election, head: BoxHead): Promise<ClosingBlockDto | null> {
+    const [{ issued, electorate }, last] = await Promise.all([
+      turnoutCounts(db, e),
+      db.boardObservation.findFirst({ where: { electionId: e.id }, orderBy: { entries: "desc" } }),
+    ]);
+    const allowed = errorAllowance(e.rules as Rules, electorate);
+    const out = { entries: head.count, issued, allowed, observedEntries: last?.entries ?? null };
+    if (last && (head.count < last.entries || (head.count === last.entries && head.chainHash !== last.head))) return { code: "BOARD_REWRITTEN", ...out };
+    if (issued - head.count > allowed) return { code: "BOARD_SHORT", ...out };
+    return null;
+  }
+
+  /** 마감했는데 공고를 적지 못하고 있으면 그 이유. 공고가 있거나, 아직 투표 중이거나, 투표함을 읽지 못했으면 null. */
+  async closingBlock(e: Election, known?: BoxHead | null): Promise<ClosingBlockDto | null> {
+    if (e.ballotType !== "SECRET" || e.frozenAt === null || e.closingRecordedAt) return null;
+    if (effectiveStatus(e, this.clock.now()) !== "CLOSED") return null;
+    const head = known === undefined ? await this.box.getHead(e.id).catch(() => null) : known;
+    if (!head || (head.status !== "CLOSED" && head.status !== "TALLIED")) return null;
+    return this.boardProblem(this.prisma, e, head);
+  }
+
+  /**
+   * 투표 중에 투표함에서 읽은 게시판의 머리를 적어 둔다(기록 수마다 처음 본 값 하나). 나중의 게시판이 이 값들을 지나가는지를
+   * 마감 공고를 적을 때와 개표할 때 견준다. 관리 화면이 투표함을 읽을 때마다 불린다: 주기적으로 부르는 작업을 두면 더 촘촘해진다.
+   * 마감한 뒤의 값은 여기에 적지 않는다: 그때의 기준은 마감 공고다.
+   */
+  async observeBoard(e: Election, head: BoxHead): Promise<void> {
+    if (e.ballotType !== "SECRET" || e.frozenAt === null) return;
+    if (head.status !== "OPEN") return;
+    await this.prisma.boardObservation.createMany({
+      data: [{ electionId: e.id, entries: head.count, head: head.chainHash, observedAt: this.clock.now() }], skipDuplicates: true,
+    }).catch(() => undefined);
   }
 
   /**
@@ -761,8 +818,10 @@ export class ElectionsService {
     if (!e || e.frozenAt === null) throw notFound("선거를 찾을 수 없습니다.");
     const [key, trustees] = await Promise.all([this.keyInfo(e), this.trusteeKeys(e, false)]);
     const frozen = electionJsonOf(e);
+    const closing = await this.closingOf(e);
     return {
-      id, status: effectiveStatus(e, this.clock.now()), visibility: e.visibility, keyMode: key.keyMode, publicKey: key.publicKey, closing: await this.closingOf(e),
+      id, status: effectiveStatus(e, this.clock.now()), visibility: e.visibility, keyMode: key.keyMode, publicKey: key.publicKey, closing,
+      closingBlocked: closing ? null : await this.closingBlock(e),
       electionFingerprint: frozen ? electionFingerprint(frozen) : null, trustees,
     };
   }
@@ -806,9 +865,11 @@ export class ElectionsService {
     const issued = turnout?.issued ?? null;
     const ballots = secret ? (head?.count ?? null) : openBallots;
     const decrypted = new Set(head?.decryptions.submitted ?? []);
+    if (head) await this.observeBoard(e, head);
     const [key, closing] = await Promise.all([this.keyInfo(e), this.closingOf(e)]);
     return {
       keyMode: key.keyMode, publicKey: key.publicKey, keygen: key.keygen, decryptionsRequired: key.required, closing,
+      closingBlocked: closing ? null : await this.closingBlock(e, head),
       id: e.id, orgId: e.orgId, org: orgOf(e.org), title: e.title, status: effectiveStatus(e, this.clock.now()), opensAt: e.opensAt, closesAt: e.closesAt,
       contests: e.contests.map((c) => ({
         title: c.title, type: c.type, winRule: c.winRule, ...(c.type === "RANKED" ? { ranked: c.ranked } : {}),

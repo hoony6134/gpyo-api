@@ -18,7 +18,7 @@ import { materialsOf } from "./materials.js";
 import { turnoutCountsById } from "./open-electorate.js";
 import { type ContestSpec, decideContest, type Decision, isAbstainOption, rankedDecision } from "./outcome.js";
 import { isRanked, rankedContestOutcome, type RankedContestOutcome } from "./ranked.js";
-import { effectiveStatus, pct, quorumOf, type Rules } from "./status.js";
+import { effectiveStatus, errorAllowance, pct, quorumOf, type Rules } from "./status.js";
 
 export type ContestOutcome = { title: string; total: number; leading: number[]; tie: boolean; margin: number };
 export type Outcome = {
@@ -30,8 +30,8 @@ export type Outcome = {
   decisions: Decision[];
 };
 
-/** 무자격 표가 가장 불리하게 들어갔다고 가정하고 빼도 결과가 유지되는가 (DESIGN 8.4) */
-const robust = (contests: Outcome["contests"], ineligible: number) => ineligible === 0 || contests.every((c) => c.margin > ineligible);
+/** 오차(빠진 표 + 재발급 + 무자격)만큼의 표가 가장 불리하게 움직였다고 가정해도 결과가 유지되는가 (DESIGN 8.4) */
+const robust = (contests: Outcome["contests"], error: number) => error <= 0 || contests.every((c) => c.margin > error);
 
 /** 문항의 판정. 순위 선택은 탈락·이양 결과에서, 나머지는 득표와 당선·가결 기준에서 낸다. */
 const decisionOf = (c: Outcome["contests"][number], spec: ContestSpec, counts: number[], electorate: number): Decision =>
@@ -177,6 +177,13 @@ export class TallyService {
       await this.audit.append({ actorId: user.id, action: "election.tally.failed", resourceType: "ELECTION", resourceId: id, detail: { code, ...(detail ? { detail } : {}) } });
       throw new ApiError(status, code, message);
     };
+    // 마감 공고를 적지 못한 선거(게시판에서 표가 빠졌거나 다시 쓰였다고 볼 때)는 개표하지 않는다
+    const blocked = await this.elections.closingBlock(before);
+    if (blocked) {
+      return fail(422, blocked.code, blocked.code === "BOARD_SHORT"
+        ? `게시판의 기록(${blocked.entries}건)이 발급한 투표권(${blocked.issued}건)보다 오차 한도(${blocked.allowed}건)를 넘게 모자랍니다. 결과를 저장하지 않았습니다.`
+        : "게시판이 투표 중에 확인한 기록과 이어지지 않습니다. 결과를 저장하지 않았습니다.");
+    }
 
     const board: BoardJson = await this.box.getBoard(id);
     if (board?.format !== "gpyo-board/v1" || !Array.isArray(board.entries)) return fail(502, "BOARD_INVALID", "투표함의 게시판 형식이 올바르지 않습니다.");
@@ -190,6 +197,12 @@ export class TallyService {
         : "개표 위원 전원의 부분 복호화가 아직 모이지 않았습니다.");
     }
     const boardHeadHash = board.entries.length ? board.entries[board.entries.length - 1].chainHash : genesisOf(expected);
+    // 게시판은 덧붙이기만 한다: 투표 중과 마감 때 이 서비스가 본 (기록 수, 체인 해시)를 이 게시판이 그대로 지나가야 한다
+    const seen = await this.prisma.boardObservation.findMany({ where: { electionId: id } });
+    const at = (n: number) => (n === 0 ? genesisOf(expected) : board.entries[n - 1]?.chainHash);
+    if (seen.some((o) => at(o.entries) !== o.head)) {
+      return fail(502, "BOARD_REWRITTEN", "게시판이 투표 중에 확인한 기록과 이어지지 않습니다. 결과를 저장하지 않았습니다.");
+    }
 
     // 앞선 요청이 같은 게시판을 검증하다 멈췄으면 거기서 이어서 한다.
     const saved = await this.prisma.tallyProgress.findUnique({ where: { electionId: id } });
@@ -238,6 +251,11 @@ export class TallyService {
       }
       // 오차 = (발급 − 표) + 재발급 + 무자격 (DESIGN 8.4)
       const error = issued - ballots + reissueCount + ineligible;
+      // 오차가 한도를 넘으면 결과로 저장하지 않는다. 발급한 투표권에 견줘 표가 크게 모자라면 게시판에서 표가 빠졌을 수 있다.
+      const allowed = errorAllowance(rules, electorate);
+      if (error > allowed) {
+        throw unprocessable("ERROR_LIMIT_EXCEEDED", `오차(${error}건)가 한도(${allowed}건)를 넘습니다. 결과를 저장하지 않았습니다.`);
+      }
       const contests: Outcome["contests"] = outcomeOf(expected.contests.map((c) => c.title ?? ""), counts)
         .map((c, k) => (isRanked(expected.contests[k]) ? rankedContestOutcome(expected.contests[k], counts[k]) : c));
       const outcome: Outcome = {
@@ -248,8 +266,8 @@ export class TallyService {
         data: {
           electionId: id, electorateCount: electorate, issuedCount: issued, ballotCount: ballots, ineligibleCount: ineligible,
           errorRatePct: electorate ? Math.round((error * 100_000) / electorate) / 1000 : 0,
-          // 무자격 표가 전부 1위에게 갔다고 가정하고 빼도 순위가 유지되는가
-          robustToError: robust(contests, ineligible),
+          // 오차만큼의 표가 전부 1위에게서 빠지거나 2위에게 더해졌다고 가정해도 순위가 유지되는가 (빠진 표도 센다)
+          robustToError: robust(contests, error),
           counts, outcome: outcome as unknown as Prisma.InputJsonObject, boardHeadHash,
         },
       });
@@ -287,7 +305,7 @@ export class TallyService {
       if (Array.isArray(outcome.decisions)) outcome.decisions[contest] = rankedDecision(next.ranked, next.total);
       await tx.tallyResult.update({
         where: { electionId: id },
-        data: { outcome: outcome as unknown as Prisma.InputJsonObject, robustToError: robust(outcome.contests, r.ineligibleCount) },
+        data: { outcome: outcome as unknown as Prisma.InputJsonObject, robustToError: robust(outcome.contests, r.issuedCount - r.ballotCount + r.ineligibleCount) },
       });
       await this.audit.append({
         actorId: user.id, action: "election.tally.tiebreak", resourceType: "ELECTION", resourceId: id,

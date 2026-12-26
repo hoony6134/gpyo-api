@@ -41,6 +41,7 @@ describe("투표권 발급: 응답을 받지 못했을 때 같은 가린 값으�
     assert.equal(again.body.blindSig, first.body.blindSig);
     const sig = blindToken.finalize(p.pk, p.msg, Uint8Array.from(Buffer.from(again.body.blindSig, "hex")), p.inv);
     assert.equal(checkToken(election, p.token, Buffer.from(sig).toString("hex")), true);
+    ctx.box.cast(d.electionId, p.token, Buffer.from(sig).toString("hex"), [0, 0]);
     assert.equal(await issued(), 1);
     assert.deepEqual([await count("token.issue"), await count("token.issue.retry")], [1, 1]);
 
@@ -60,14 +61,17 @@ describe("투표권 발급: 응답을 받지 못했을 때 같은 가린 값으�
   it("명부에서 제외된 뒤에는 다시 받을 수 없고, 마감하면 해시를 지운다", async () => {
     const u = await ctx.login(sid(2));
     const p = prepare();
-    assert.equal((await ctx.call("POST", `${E()}/token`, { token: u.token, body: { blinded: p.blinded } })).status, 200);
+    const got = await ctx.call("POST", `${E()}/token`, { token: u.token, body: { blinded: p.blinded } });
+    assert.equal(got.status, 200);
+    const sig = blindToken.finalize(p.pk, p.msg, Uint8Array.from(Buffer.from(got.body.blindSig, "hex")), p.inv);
+    ctx.box.cast(d.electionId, p.token, Buffer.from(sig).toString("hex"), [1, 1]);
     const where = { electionId_studentId: { electionId: d.electionId, studentId: sid(2) } };
     await ctx.prisma.electorateEntry.update({ where, data: { ineligibleAt: new Date(), ineligibleReason: "시험" } });
     assert.equal((await ctx.call("POST", `${E()}/token`, { token: u.token, body: { blinded: p.blinded } })).status, 403);
     await ctx.prisma.electorateEntry.update({ where, data: { ineligibleAt: null, ineligibleReason: null } });
 
     ctx.clock.advance(11 * HOUR);
-    assert.equal((await ctx.call("GET", `${E()}/closing`)).body.closing.entries, 0);
+    assert.equal((await ctx.call("GET", `${E()}/closing`)).body.closing.entries, 2);
     assert.equal(await ctx.prisma.electorateEntry.count({ where: { electionId: d.electionId, blindedHash: { not: null } } }), 0);
     assert.equal(await issued(), 2);
   });

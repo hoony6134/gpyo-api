@@ -323,11 +323,11 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
     assert.equal(r1.status, 422);
     assert.equal(r1.body.code, "BOARD_INVALID");
 
-    // 투표함이 표 하나를 뺐다 (체인이 끊긴다)
+    // 투표함이 표 하나를 뺐다: 투표 중에 진행 현황을 보며 적어 둔 기록 수·체인 해시와 이어지지 않는다 (체인도 끊긴다)
     const dropped = structuredClone(good);
     dropped.entries.splice(1, 1);
     ctx.box.boards.set(d.electionId, dropped);
-    assert.equal((await ctx.call("POST", `${E()}/tally`, { token: t })).body.code, "BOARD_INVALID");
+    assert.equal((await ctx.call("POST", `${E()}/tally`, { token: t })).body.code, "BOARD_REWRITTEN");
 
     // 투표함이 다른 발급 키를 쓴 선거로 바꿔치기했다
     const swapped = structuredClone(good);

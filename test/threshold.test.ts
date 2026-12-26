@@ -390,7 +390,7 @@ describe("문턱 방식의 개표 위원 키", () => {
       const { d, election } = await closed();
       const before = await ctx.call("GET", `${E(d)}/closing`);
       const { electionFingerprint, trustees: holders, ...rest } = before.body;
-      assert.deepEqual(rest, { id: d.electionId, status: "OPEN", visibility: "PUBLIC", keyMode: { mode: "THRESHOLD", threshold: 2, trustees: 3 }, publicKey: electionPublicKey(election), closing: null });
+      assert.deepEqual(rest, { id: d.electionId, status: "OPEN", visibility: "PUBLIC", keyMode: { mode: "THRESHOLD", threshold: 2, trustees: 3 }, publicKey: electionPublicKey(election), closing: null, closingBlocked: null });
       // 로그인 없이 보는 공고: 선거 정의의 지문과 위원 키의 지문만 있고 이름은 없다
       assert.match(electionFingerprint, /^[0-9a-f]{64}$/);
       assert.deepEqual(holders.map((h: Record<string, unknown>) => Object.keys(h).sort()), [["index", "keyFingerprint"], ["index", "keyFingerprint"], ["index", "keyFingerprint"]]);
@@ -405,7 +405,8 @@ describe("문턱 방식의 개표 위원 키", () => {
       assert.deepEqual((await ctx.call("GET", `${E(d)}/admin`, { token: t })).body.closing, pub.body.closing);
       const logs = await ctx.prisma.auditLog.findMany({ where: { resourceId: d.electionId, action: "election.closing.record" } });
       assert.equal(logs.length, 1, "한 번만 적는다");
-      assert.deepEqual(logs[0].detail, { entries: 3, head });
+      assert.deepEqual(logs[0].detail, { entries: 3, head, issued: 3 });
+      assert.equal(pub.body.closing.issued, 3, "공고에는 이 서비스가 발급한 투표권 수도 있다");
 
       // 투표함이 마감 뒤에 기록을 더 받았다면(있어서는 안 되는 일) 공고는 그대로이고, 개표는 받지 않는다
       const late = await obtainToken(ctx, election, (await ctx.login(sid(4))).token);
