@@ -111,6 +111,72 @@ describe("명단 양식", () => {
     }
   });
 
+  it("긴 칸 하나로 서버를 붙잡아 둘 수 없다: 길이를 먼저 보고, 정규식은 되돌아가지 않는다", () => {
+    const within = (ms: number, f: () => void, what: string) => {
+      const t = performance.now();
+      f();
+      assert.ok(performance.now() - t < ms, `${what}: ${Math.round(performance.now() - t)}ms`);
+    };
+    // 예전 정규식은 이 입력들에서 길이의 제곱만큼 걸렸다(20만 자에 수십 초)
+    for (const email of ["a@" + ".".repeat(200_000) + "@", "a@" + "b.".repeat(100_000), "a".repeat(200_000) + "@b.c"]) {
+      within(500, () => {
+        const r = validateRows([{ row: 1, studentId: sid(1), name: "김지스트", email }], UNDERGRAD);
+        assert.deepEqual(r.rejected.map((x) => x.reason), ["INVALID_EMAIL"]);
+      }, "메일");
+    }
+    for (const text of ["a" + " ".repeat(200_000) + "b", "a" + "(".repeat(200_000), "a" + " (".repeat(100_000) + sid(1) + ")"]) {
+      within(500, () => {
+        const read = readText(`호실\t거주현황\nG101\t${text}\n`);
+        assert.deepEqual(read.rejected.map((x) => x.reason), ["INVALID_RESIDENT"]);
+        assert.equal(read.rows.length, 0);
+      }, "거주자 칸");
+    }
+    within(500, () => {
+      const r = validateRows([{ row: 1, studentId: "2".repeat(200_000), name: "김지스트" }], UNDERGRAD);
+      assert.deepEqual(r.rejected.map((x) => x.reason), ["INVALID_STUDENT_ID"]);
+    }, "학번");
+    // 받는 주소와 받지 않는 주소
+    const ok = (email: string) => validateRows([{ row: 1, studentId: sid(1), name: "김지스트", email }], UNDERGRAD).members.length === 1;
+    for (const email of ["a@gm.gist.ac.kr", "first.last+tag@gist.ac.kr", "A@B.KR"]) assert.equal(ok(email), true, email);
+    for (const email of ["a@b", "a@b..kr", "a@.b.kr", "a@b.kr.", "a@@b.kr", "a b@c.kr", "@b.kr", "a".repeat(250) + "@b.kr"]) assert.equal(ok(email), false, email);
+    // 이름 안의 괄호와 긴 메모는 전처럼 받는다
+    const memo = readText(`호실\tG/I/S/T\t거주현황\nG101\tG\t김지스트(Kim) (${sid(1)}) ${"메모 ".repeat(40)}\n`);
+    assert.deepEqual(memo.rows.map((x) => [x.studentId, x.name]), [[sid(1), "김지스트(Kim)"]]);
+    // 분류도 이름처럼 100자까지만 남긴다
+    assert.equal(validateRows([{ row: 1, studentId: sid(1), name: "김지스트", category: "G".repeat(5000) }], UNDERGRAD).members[0].category?.length, 100);
+  });
+
+  it("표의 크기는 읽기 전에 확인한다: 파일이 적어 둔 범위는 믿지 않는다", () => {
+    const book = (ws: XLSX.WorkSheet, bookType: "xlsx" | "biff8" = "xlsx"): Uint8Array => {
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "명단");
+      return XLSX.write(wb, { type: "buffer", bookType });
+    };
+    const tooLarge = (e: { code: string }) => e.code === "ROSTER_TOO_LARGE";
+    // 칸은 넷인데 300행 × 16,384열이라고 적어 둔 파일(더 크게 적을 수도 있다): 값이 든 칸까지만 읽는다
+    const lying = XLSX.utils.aoa_to_sheet([["학번", "이름"], [sid(1), "김지스트"]]);
+    lying["!ref"] = "A1:XFD300";
+    assert.deepEqual(tableFromFile(book(lying), "a.xlsx"), [["학번", "이름"], [sid(1), "김지스트"]]);
+    // 값이 실제로 먼 칸에 있으면 거절한다 (열이 너무 많다 / 행이 너무 많다 / 칸이 너무 많다)
+    const wide = XLSX.utils.aoa_to_sheet([["학번", "이름"], [sid(1), "김지스트"]]);
+    XLSX.utils.sheet_add_aoa(wide, [["x"]], { origin: "CV2" });
+    assert.throws(() => tableFromFile(book(wide), "a.xlsx"), tooLarge);
+    const tall = XLSX.utils.aoa_to_sheet([["학번", "이름"], [sid(1), "김지스트"]]);
+    XLSX.utils.sheet_add_aoa(tall, [["x"]], { origin: "A30000" });
+    assert.throws(() => tableFromFile(book(tall), "a.xlsx"), tooLarge);
+    assert.throws(() => tableFromFile(book(tall, "biff8"), "a.xls"), tooLarge);
+    const big = XLSX.utils.aoa_to_sheet([["학번", "이름"], [sid(1), "김지스트"]]);
+    XLSX.utils.sheet_add_aoa(big, [["x"]], { origin: "BL19000" });
+    assert.throws(() => tableFromFile(book(big), "a.xlsx"), tooLarge);
+    // 빈 시트는 빈 표
+    assert.deepEqual(tableFromFile(book(XLSX.utils.aoa_to_sheet([])), "a.xlsx"), []);
+    // csv 와 붙여 넣은 글도 행 수를 먼저 본다
+    const lines = "학번,이름\n" + `${sid(1)},김지스트\n`.repeat(20_011);
+    assert.throws(() => tableFromFile(Buffer.from(lines), "a.csv"), tooLarge);
+    assert.throws(() => readText(lines), tooLarge);
+    assert.equal(tableFromFile(Buffer.from("학번,이름\n" + `${sid(1)},김지스트\n`.repeat(20_000)), "a.csv").length, 20_001);
+  });
+
   it("고른 양식의 머리글이 없으면 맞아 보이는 양식을 알려 준다", () => {
     assert.throws(() => readTable(housingTable(), "standard"), (e: { code: string; extra: unknown }) => e.code === "ROSTER_HEADER_NOT_FOUND" && JSON.stringify(e.extra) === '{"detected":"housing"}');
     assert.throws(() => readTable([["학번", "이름"], [sid(1), "김지스트"]], "housing"), (e: { code: string; extra: unknown; message: string }) =>

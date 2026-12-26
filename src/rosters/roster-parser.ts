@@ -29,8 +29,19 @@ export const rejection = (row: number, reason: RejectReason, label?: string): Re
   row, ...(label ? { label } : {}), reason, message: label ? `${label}: ${MESSAGES[reason]}` : MESSAGES[reason],
 });
 
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const MAX_ROWS = 20_000;
+// 정규식은 길이를 먼저 확인한 값에만 쓰고, 되돌아가며 다시 읽을 여지가 없는 모양으로 둔다
+// (칸 하나가 수십 KB 일 때 걸리는 시간이 길이의 제곱으로 늘지 않도록).
+const MAX_EMAIL = 254;
+const MAX_STUDENT_ID = 32;
+const MAX_TEXT = 100; // 이름·분류는 이 길이까지만 저장한다
+/** 받는 주소: 골뱅이 하나, 그 뒤는 점으로 나뉜 두 마디 이상. 마디가 비면(연속한 점, 맨 앞·맨 뒤의 점) 받지 않는다. */
+const EMAIL = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+export const MAX_ROWS = 20_000;
+/** 표(머리글 포함)의 크기 상한. 행으로 바꾸기 전에 확인한다. */
+export const MAX_TABLE_ROWS = MAX_ROWS + 10;
+export const MAX_TABLE_COLS = 64;
+export const MAX_TABLE_CELLS = 500_000;
+const tooLarge = () => badRequest(`한 번에 ${MAX_ROWS}행, ${MAX_TABLE_COLS}열까지만 올릴 수 있습니다.`, "ROSTER_TOO_LARGE");
 
 /** UTF-8 로 읽히면 UTF-8, 아니면 CP949(한글 엑셀이 저장하는 csv) 로 읽는다. */
 export function decodeText(buf: Uint8Array): string {
@@ -45,14 +56,53 @@ export function decodeText(buf: Uint8Array): string {
 
 export const cell = (v: unknown): string => (v === null || v === undefined ? "" : String(v).trim());
 
+/** csv·붙여 넣은 글을 표로 읽는다. 상한보다 한 행만 더 읽고, 넘으면 거절한다. */
+export function tableFromCsv(text: string): unknown[][] {
+  const rows = Papa.parse<string[]>(text, { skipEmptyLines: "greedy", preview: MAX_TABLE_ROWS + 1 }).data;
+  if (rows.length > MAX_TABLE_ROWS) throw tooLarge();
+  return rows;
+}
+
+/**
+ * 시트의 범위를 실제로 값이 든 칸까지로 줄인다. 파일이 적어 둔 범위(!ref)는 믿지 않는다:
+ * 칸 몇 개짜리 파일이 100만 행 × 16,384열이라고 적어 두면 sheet_to_json 이 그 빈 칸을 전부 배열로 만든다.
+ * 줄인 뒤에도 상한을 넘으면 거절한다. 값이 하나도 없으면 null.
+ */
+function usedRange(ws: XLSX.WorkSheet): string | null {
+  if (typeof ws["!ref"] !== "string") return null;
+  const range = XLSX.utils.decode_range(ws["!ref"]);
+  let lastRow = -1;
+  let lastCol = -1;
+  const dense = (ws as Record<string, unknown>)["!data"] ?? (Array.isArray(ws) ? ws : null);
+  if (Array.isArray(dense)) {
+    // 촘촘한(dense) 시트: 행의 배열
+    dense.forEach((row: unknown, r) => {
+      if (!Array.isArray(row)) return;
+      lastRow = Math.max(lastRow, r);
+      lastCol = Math.max(lastCol, row.length - 1);
+    });
+  } else {
+    for (const key of Object.keys(ws)) {
+      if (key.charCodeAt(0) === 0x21) continue; // "!ref" 같은 시트 속성
+      const at = XLSX.utils.decode_cell(key);
+      if (at.r > lastRow) lastRow = at.r;
+      if (at.c > lastCol) lastCol = at.c;
+    }
+  }
+  range.e.r = Math.min(range.e.r, lastRow);
+  range.e.c = Math.min(range.e.c, lastCol);
+  if (range.e.r < range.s.r || range.e.c < range.s.c) return null;
+  const rows = range.e.r - range.s.r + 1;
+  const cols = range.e.c - range.s.c + 1;
+  if (rows > MAX_TABLE_ROWS || cols > MAX_TABLE_COLS || rows * cols > MAX_TABLE_CELLS) throw tooLarge();
+  return XLSX.utils.encode_range(range);
+}
+
 export function tableFromFile(buf: Uint8Array, fileName: string): unknown[][] {
   const ext = fileName.toLowerCase().split(".").pop() ?? "";
   const isZip = buf[0] === 0x50 && buf[1] === 0x4b;
   const isOle = buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0;
-  if (ext === "csv" && !isZip && !isOle) {
-    const parsed = Papa.parse<string[]>(decodeText(buf), { skipEmptyLines: "greedy" });
-    return parsed.data;
-  }
+  if (ext === "csv" && !isZip && !isOle) return tableFromCsv(decodeText(buf));
   if ((ext === "xlsx" && isZip) || (ext === "xls" && isOle)) {
     let wb: XLSX.WorkBook;
     try {
@@ -62,7 +112,9 @@ export function tableFromFile(buf: Uint8Array, fileName: string): unknown[][] {
     }
     const ws = wb.Sheets[wb.SheetNames[0]];
     if (!ws) throw badRequest("엑셀 파일에 시트가 없습니다.", "ROSTER_FILE_UNREADABLE");
-    return XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, raw: true, defval: "", blankrows: true });
+    const range = usedRange(ws);
+    if (range === null) return [];
+    return XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, raw: true, defval: "", blankrows: true, range });
   }
   throw badRequest("csv, xls, xlsx 파일만 올릴 수 있습니다.", "ROSTER_FILE_TYPE");
 }
@@ -80,13 +132,13 @@ export function validateRows(rows: RawRow[], undergrad: RegExp): { members: Memb
     const email = cell(r.email).toLowerCase();
     const category = cell(r.category);
     if (!studentId) reject(r, "MISSING_STUDENT_ID");
-    else if (!undergrad.test(studentId)) reject(r, "INVALID_STUDENT_ID");
+    else if (studentId.length > MAX_STUDENT_ID || !undergrad.test(studentId)) reject(r, "INVALID_STUDENT_ID");
     else if (!name) reject(r, "MISSING_NAME");
-    else if (email && !EMAIL.test(email)) reject(r, "INVALID_EMAIL");
+    else if (email && (email.length > MAX_EMAIL || !EMAIL.test(email))) reject(r, "INVALID_EMAIL");
     else if (seen.has(studentId)) reject(r, "DUPLICATE_STUDENT_ID");
     else {
       seen.add(studentId);
-      members.push({ studentId, name: name.slice(0, 100), email: email || null, category: category || null });
+      members.push({ studentId, name: name.slice(0, MAX_TEXT), email: email || null, category: category.slice(0, MAX_TEXT) || null });
     }
   }
   return { members, rejected };

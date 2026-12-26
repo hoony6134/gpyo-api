@@ -1,8 +1,7 @@
 // 명단 양식. 표(행의 배열)에서 머리글 행을 찾아 "학번·이름·분류" 행으로 바꾼다.
 // 양식을 더하려면 Template 하나를 만들어 TEMPLATES 에 넣는다(앞에 둔 것부터 머리글을 맞춰 본다).
-import Papa from "papaparse";
 import { ApiError, badRequest } from "../common/errors.js";
-import { cell, type RawRow, type Rejected, rejection, tableFromFile } from "./roster-parser.js";
+import { cell, type RawRow, type Rejected, rejection, tableFromCsv, tableFromFile } from "./roster-parser.js";
 
 export const TEMPLATE_IDS = ["standard", "housing"] as const;
 export type TemplateId = (typeof TEMPLATE_IDS)[number];
@@ -72,8 +71,12 @@ const standard: Template = {
 // 동과 호실은 거부 사유를 알려 줄 때만 쓰고 저장하지 않는다. 분류에는 하우스만 넣는다.
 
 const HOUSING = { building: ["동"], room: ["호실", "호"], house: ["g/i/s/t", "하우스", "house"], residents: ["거주현황", "거주자"] };
-/** 이름(학번). 전각 괄호와 띄어쓰기, 뒤에 붙은 메모는 받아 준다. */
-const RESIDENT = /^(.+?)\s*\(\s*(\d{8})\s*\)/;
+/**
+ * 이름(학번). 전각 괄호와 띄어쓰기, 뒤에 붙은 메모는 받아 준다.
+ * 칸의 길이를 먼저 확인하고(MAX_RESIDENT_CELL), 반복 횟수에도 끝을 둔다: 긴 칸 하나로 시간이 길이의 제곱만큼 걸리지 않도록.
+ */
+const RESIDENT = /^(\S.{0,99}?)\s{0,5}\(\s{0,5}(\d{8})\s{0,5}\)/;
+const MAX_RESIDENT_CELL = 300;
 
 const housing: Template = {
   id: "housing",
@@ -100,7 +103,7 @@ const housing: Template = {
       for (let c = cols.residents; c < end; c++) {
         const text = cell(r[c]).replace(/（/g, "(").replace(/）/g, ")");
         if (!text) continue;
-        const m = RESIDENT.exec(text);
+        const m = text.length > MAX_RESIDENT_CELL ? null : RESIDENT.exec(text);
         if (!m) rejected.push(rejection(i + 1, "INVALID_RESIDENT", label));
         else if (!house) rejected.push(rejection(i + 1, "MISSING_HOUSE", label));
         else rows.push({ row: i + 1, label, studentId: m[2], name: m[1], email: "", category: house });
@@ -129,7 +132,7 @@ export function readTable(table: Table, wanted?: TemplateId): Parsed & { templat
   return { ...template.parse(table, headerAt), template: template.id, detected };
 }
 
-export const tableFromText = (text: string): Table => Papa.parse<string[]>(text, { skipEmptyLines: "greedy" }).data;
+export const tableFromText = (text: string): Table => tableFromCsv(text);
 
 export function readFile(buf: Uint8Array, fileName: string, wanted?: TemplateId) {
   return readTable(tableFromFile(buf, fileName), wanted);

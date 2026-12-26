@@ -10,7 +10,7 @@ import { badRequest, conflict, notFound } from "../common/errors.js";
 import { isForeignKeyViolation, isUniqueViolation, PrismaService } from "../common/prisma.service.js";
 import { RbacService } from "../rbac/rbac.service.js";
 import { groupName } from "./group-name.js";
-import { categoryCounts, contentHash, diffMembers, type Member, type RawRow, REJECT_REASONS, type Rejected, summaryText, validateRows } from "./roster-parser.js";
+import { categoryCounts, contentHash, diffMembers, MAX_ROWS, type Member, type RawRow, REJECT_REASONS, type Rejected, summaryText, validateRows } from "./roster-parser.js";
 import { isTemplateId, readFile, readText, TEMPLATE_IDS, type TemplateId } from "./templates.js";
 
 export class CreateGroupRequest {
@@ -197,6 +197,7 @@ export class RostersController {
     } else if (typeof body?.text === "string") {
       ({ rows, rejected: early, ...read } = readText(body.text, want));
     } else if (Array.isArray(body?.rows)) {
+      if (body.rows.length > MAX_ROWS) throw badRequest(`한 번에 ${MAX_ROWS}행까지만 올릴 수 있습니다.`, "ROSTER_TOO_LARGE");
       rows = body.rows.map((r, i) => {
         const o = (r && typeof r === "object" ? r : {}) as Record<string, unknown>;
         return { row: i + 1, studentId: o.studentId, name: o.name, email: o.email, category: o.category };
