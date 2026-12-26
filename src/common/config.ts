@@ -13,6 +13,8 @@ export class AppConfig {
     studentIdVerifiedClaim: string;
     nameClaim: string;
     emailClaim: string;
+    /** 이메일 클레임 전체(소문자)가 맞아야 하는 형식. null 이면 확인하지 않는다(OIDC_EMAIL_DOMAINS=*) */
+    emailPattern: RegExp | null;
   } | null;
   sessionSecret!: Uint8Array;
   sessionTtlMin!: number;
@@ -51,6 +53,20 @@ function required(env: Env, name: string): string {
 
 const stripSlash = (s: string) => s.replace(/\/+$/, "");
 
+/**
+ * 학생 메일 주소 형식. 주소 전체가 맞아야 한다: 로컬 부분은 영문 소문자·숫자와 . _ - 만(64자까지),
+ * 도메인은 OIDC_EMAIL_DOMAINS 에 적은 것 중 하나와 글자 그대로 같아야 한다. 따옴표·공백·@ 가 든 주소는 맞지 않는다.
+ */
+function emailPatternOf(env: Env): RegExp | null {
+  const raw = (env.OIDC_EMAIL_DOMAINS ?? "gm.gist.ac.kr").trim();
+  if (raw === "*") return null;
+  const domains = raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (domains.length === 0 || domains.some((d) => !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(d))) {
+    throw new Error("OIDC_EMAIL_DOMAINS: 도메인을 쉼표로 구분해 적어 주세요 (예: gm.gist.ac.kr). 확인하지 않으려면 *");
+  }
+  return new RegExp(`^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?@(?:${domains.map((d) => d.replaceAll(".", "\\.")).join("|")})$`);
+}
+
 export function loadConfig(env: Env = process.env): AppConfig {
   const c = new AppConfig();
   c.databaseUrl = required(env, "DATABASE_URL");
@@ -70,6 +86,7 @@ export function loadConfig(env: Env = process.env): AppConfig {
       studentIdVerifiedClaim: env.OIDC_STUDENT_ID_VERIFIED_CLAIM?.trim() || "is_student_id_verified",
       nameClaim: env.OIDC_NAME_CLAIM?.trim() || "name",
       emailClaim: env.OIDC_EMAIL_CLAIM?.trim() || "email",
+      emailPattern: emailPatternOf(env),
     };
   } else {
     c.oidc = null;

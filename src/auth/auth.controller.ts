@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Post } from "@nestjs/common";
+import { Body, Controller, Get, HttpCode, Param, Post } from "@nestjs/common";
 import { ApiBearerAuth, ApiOkResponse, ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
 import { IsEmail, IsNotEmpty, IsString, MaxLength } from "class-validator";
 import { RbacService } from "../rbac/rbac.service.js";
@@ -82,6 +82,18 @@ export class AuthController {
   @ApiOkResponse({ type: SessionResponse })
   devLogin(@Body() body: DevLoginRequest): Promise<SessionResponse> {
     return this.auth.devLogin(body);
+  }
+
+  /**
+   * 계정에 묶인 학번을 푼다. 학번이 정정됐거나 인포팀 계정을 새로 만든 사람이 다시 로그인할 수 있게 하는 길이다.
+   * SYSTEM 범위의 grant.manage(시스템 관리자)만 할 수 있고 감사 로그에 남는다.
+   */
+  @Post("users/:id/student-id/reset")
+  @HttpCode(204)
+  @ApiBearerAuth()
+  async resetStudentId(@CurrentUser() user: RequestUser, @Param("id") id: string): Promise<void> {
+    await this.rbac.require(user.id, "grant.manage", { type: "SYSTEM", id: null });
+    await this.auth.resetStudentId(user.id, id);
   }
 
   @Get("me")

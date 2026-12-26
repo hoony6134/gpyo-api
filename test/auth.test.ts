@@ -100,7 +100,7 @@ describe("OIDC ID 토큰 검증 (로컬 JWKS)", () => {
     ctx = await startApp({
       env: {
         AUTH_MODE: "oidc", OIDC_ISSUER: issuer, OIDC_AUDIENCE: audience, OIDC_JWKS_URL: `${issuer}/jwks`,
-        OIDC_STUDENT_ID_CLAIM: "sid", SYSTEM_ADMIN_SUBS: "",
+        OIDC_STUDENT_ID_CLAIM: "sid", SYSTEM_ADMIN_SUBS: "admin-sub",
       },
     });
   });
@@ -158,6 +158,76 @@ describe("OIDC ID 토큰 검증 (로컬 JWKS)", () => {
       assert.equal(r.body.code, "NOT_UNDERGRAD");
     }
     assert.equal(await ctx.prisma.user.count({ where: { sub: { in: ["u2", "u3", "u4"] } } }), 0);
+  });
+
+  it("계정에 묶인 학번은 바뀌지 않고, 한 학번은 한 계정에만 묶인다", async () => {
+    const denied = () => ctx.prisma.auditLog.findMany({ where: { action: "auth.login.denied" }, orderBy: { seq: "asc" } });
+    const before = (await denied()).length;
+    const first = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "pin-1", sid: sid(21) }) } });
+    assert.equal(first.status, 200);
+    // 성공한 로그인은 감사 로그에 적지 않고(발급 기록과 시각으로 이어 붙일 수 없도록), 가입·로그인 시각은 날짜(한국 시각 0시)까지만 남긴다
+    assert.equal(await ctx.prisma.auditLog.count({ where: { action: "auth.login" } }), 0);
+    const saved = await ctx.prisma.user.findUniqueOrThrow({ where: { sub: "pin-1" } });
+    for (const at of [saved.createdAt, saved.lastLoginAt!]) {
+      assert.equal((at.getTime() + 9 * 3_600_000) % 86_400_000, 0);
+      assert.ok(at <= ctx.clock.now() && ctx.clock.now().getTime() - at.getTime() < 86_400_000);
+    }
+
+    // 같은 계정이 다른 학번으로 오면 받지 않고, 저장된 학번도 그대로다
+    const changed = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "pin-1", sid: sid(22) }) } });
+    assert.equal(changed.status, 403);
+    assert.equal(changed.body.code, "STUDENT_ID_CHANGED");
+    const u = await ctx.prisma.user.findUniqueOrThrow({ where: { sub: "pin-1" } });
+    assert.equal(u.studentId, sid(21));
+    assert.equal(u.boundStudentId, sid(21));
+
+    // 다른 계정이 이미 묶인 학번으로 오면 받지 않고, 계정도 만들어지지 않는다
+    const taken = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "pin-2", sid: sid(21) }) } });
+    assert.equal(taken.status, 403);
+    assert.equal(taken.body.code, "STUDENT_ID_TAKEN");
+    assert.equal(await ctx.prisma.user.count({ where: { sub: "pin-2" } }), 0);
+
+    assert.deepEqual((await denied()).slice(before).map((x) => x.detail), [
+      { reason: "STUDENT_ID_CHANGED", userId: u.id },
+      { reason: "STUDENT_ID_TAKEN", userId: u.id },
+    ]);
+    // 같은 학번으로 다시 로그인하는 것은 된다
+    assert.equal((await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "pin-1", sid: sid(21) }) } })).status, 200);
+  });
+
+  it("시스템 관리자가 묶음을 풀면 그 학번은 다른 계정에 묶일 수 있다", async () => {
+    const admin = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "admin-sub", sid: sid(30) }) } });
+    const old = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "old-account", sid: sid(31) }) } });
+    assert.equal(old.status, 200);
+    const reset = (token: string) => ctx.call("POST", `/users/${old.body.user.id}/student-id/reset`, { token });
+    assert.equal((await reset(old.body.token)).status, 403, "시스템 관리자만");
+    assert.equal((await reset(admin.body.token)).status, 204);
+    assert.equal((await ctx.call("POST", "/users/none/student-id/reset", { token: admin.body.token })).status, 404);
+
+    // 풀린 계정의 세션은 학번이 인증되지 않은 계정이 된다
+    assert.equal((await ctx.call("GET", "/me", { token: old.body.token })).body.user.studentId, null);
+    const fresh = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "new-account", sid: sid(31) }) } });
+    assert.equal(fresh.status, 200);
+    assert.equal((await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "old-account", sid: sid(31) }) } })).body.code, "STUDENT_ID_TAKEN");
+    const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: "user.studentid.reset" } });
+    assert.equal(log.actorId, admin.body.user.id);
+    assert.deepEqual(log.detail, { userId: old.body.user.id, wasBound: true });
+  });
+
+  it("이메일 클레임은 학생 메일 도메인의 엄격한 주소여야 한다", async () => {
+    const bad = [
+      "gist@gist.ac.kr", "gist@gm.gist.ac.kr.evil.example", "gist@evil.example", "\"a b\"@gm.gist.ac.kr", "\"x@evil.example\"@gm.gist.ac.kr",
+      " gist@gm.gist.ac.kr", "gist@gm.gist.ac.kr ", "a..b@gm.gist.ac.kr", ".a@gm.gist.ac.kr", "a@b@gm.gist.ac.kr", "gist@gm.gist.ac.kr\n", "", 7, null,
+    ];
+    for (const [i, email] of bad.entries()) {
+      const r = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: `mail-${i}`, sid: sid(40 + i), email }) } });
+      assert.equal(r.status, 403, String(email));
+      assert.equal(r.body.code, "EMAIL_NOT_ALLOWED", String(email));
+    }
+    assert.equal(await ctx.prisma.user.count({ where: { sub: { startsWith: "mail-" } } }), 0);
+    const ok = await ctx.call("POST", "/auth/session", { body: { idToken: await sign({ ...good, sub: "mail-ok", sid: sid(60), email: "Gil-Dong.Hong_1@GM.GIST.AC.KR" }) } });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.user.email, "gil-dong.hong_1@gm.gist.ac.kr");
   });
 
   it("AUTH_MODE=oidc 에서는 dev-login 이 404", async () => {

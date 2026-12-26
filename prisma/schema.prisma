@@ -20,6 +20,8 @@ model User {
   email             String
   studentId         String? // 20XX5XXX 형식만 학부생으로 인정 (시스템 설정의 정규식)
   studentIdVerified Boolean  @default(false)
+  /// 처음 로그인할 때 이 계정(sub)에 묶인 학번. 한 번 묶이면 바뀌지 않고, 한 학번은 한 계정에만 묶인다
+  boundStudentId    String?  @unique
   createdAt         DateTime @default(now())
   lastLoginAt       DateTime?
   orgQuota          Int      @default(10) // 만들 수 있는 단체 수. 한도 요청이 승인되면 늘어난다
