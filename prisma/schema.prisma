@@ -394,7 +394,7 @@ model ElectorateEntry {
   email      String?
   category   String?
   source     MemberSource
-  userId     String? // 로그인해서 연결된 계정
+  userId     String? // 로그인해서 연결된 계정. 발급된 행에서는 (선거, 계정)이 유일하다(부분 유일 인덱스 ElectorateEntry_one_issuance_per_account)
   user       User?        @relation(fields: [userId], references: [id])
 
   tokenIssuedAt DateTime? // 발급 = 투표한 것으로 본다. 어떤 표인지는 알 수 없다

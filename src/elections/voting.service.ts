@@ -5,12 +5,18 @@ import type { RequestUser } from "../auth/decorators.js";
 import { Clock } from "../common/clock.js";
 import { AppConfig } from "../common/config.js";
 import { badRequest, conflict, forbidden, notFound, unauthorized } from "../common/errors.js";
-import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
+import { isUniqueViolation, PrismaService, type Tx } from "../common/prisma.service.js";
 import type { MyOpenBallot, TurnoutResponse } from "./dto.js";
 import { electionJsonOf, SMALL_ELECTORATE } from "./elections.service.js";
 import { openIssuerSecret } from "./issuer-key.js";
 import { turnoutCounts } from "./open-electorate.js";
 import { effectiveStatus, milestoneProgress, milestonesOf, pct, quorumOf, type Rules } from "./status.js";
+
+const ACCOUNT_USED: unique symbol = Symbol("ACCOUNT_USED");
+
+/** 이 계정이 이 선거에서 지금의 학번이 아닌 다른 선거인의 행으로 이미 투표권을 받았는가(기명투표는 표를 냈는가) */
+const claimedByAccount = async (tx: Tx, electionId: string, userId: string, studentId: string): Promise<boolean> =>
+  (await tx.electorateEntry.count({ where: { electionId, userId, tokenIssuedAt: { not: null }, studentId: { not: studentId } } })) > 0;
 
 @Injectable()
 export class VotingService {
@@ -28,6 +34,9 @@ export class VotingService {
    *   동시에 여러 요청이 와도 한 요청만 행을 바꾸고 나머지는 409 를 받는다.
    * - 가린 값과 서명은 어디에도 저장하지 않고 로그에도 남기지 않는다. 응답을 받지 못하면 재발급 절차(다음 단계)로만 다시 받을 수 있다.
    * - 감사 로그에는 "이 선거에서 발급이 한 건 있었다"만 남긴다. 누가 받았는지는 선거인 명부의 tokenIssuedAt 에만 있다.
+   * - 한 계정(User)은 한 선거에서 선거인 한 명의 투표권만 받는다. 로그인할 때마다 계정의 학번이 ID 토큰의 값으로 바뀌므로,
+   *   학번이 달라진 같은 계정이 다른 선거인의 행으로 또 받으려 하면 409 ACCOUNT_ALREADY_ISSUED 로 거절한다.
+   *   같은 조건을 부분 유일 인덱스(ElectorateEntry_one_issuance_per_account)가 DB 에서도 지킨다.
    */
   async issueToken(user: RequestUser, electionId: string, blindedHex: string): Promise<{ blindSig: string }> {
     const e = await this.prisma.election.findUnique({ where: { id: electionId } });
@@ -58,9 +67,11 @@ export class VotingService {
     if (blindedHex.length !== len * 2) throw badRequest("가린 값의 길이가 발급 키와 맞지 않습니다.", "INVALID_BLINDED");
     const blinded = Uint8Array.from(Buffer.from(blindedHex, "hex"));
 
-    const blindSig = await this.prisma.$transaction(async (tx) => {
+    const issued = await this.prisma.$transaction<string | null | typeof ACCOUNT_USED>(async (tx) => {
       // 투표 시작 전 명부 수정과 겹치지 않게 선거 행을 공유 잠금으로 잡는다(발급끼리는 서로 막지 않는다)
       await tx.$queryRaw`SELECT "id" FROM "Election" WHERE "id" = ${electionId} FOR SHARE`;
+      // 이 계정이 이 선거에서 다른 학번의 행으로 이미 받았는가
+      if (await claimedByAccount(tx, electionId, user.id, studentId)) return ACCOUNT_USED;
       // 명부 없는 선거는 (선거, 학번) 유일 제약으로 한 사람에게 한 번만 발급한다. 이미 있으면 한 줄도 들어가지 않는다.
       const claimed = entry
         ? await tx.electorateEntry.updateMany({
@@ -83,7 +94,17 @@ export class VotingService {
       }
       await this.audit.append({ actorId: null, action: "token.issue", resourceType: "ELECTION", resourceId: electionId }, tx);
       return Buffer.from(sig).toString("hex");
+    }).catch((err: unknown): typeof ACCOUNT_USED => {
+      // 같은 계정의 두 요청이 서로 다른 학번으로 동시에 들어왔다: 인덱스가 늦은 쪽을 막는다
+      if (isUniqueViolation(err)) return ACCOUNT_USED;
+      throw err;
     });
+    if (issued === ACCOUNT_USED) {
+      // 누가 시도했는지 남긴다: 한 계정이 여러 선거인의 투표권을 받으려 한 흔적이다
+      await deny("ACCOUNT_ALREADY_ISSUED", true);
+      throw conflict("ACCOUNT_ALREADY_ISSUED", "이 계정으로 이미 이 선거의 투표권을 받았습니다.");
+    }
+    const blindSig = issued;
     if (blindSig === null) {
       // 발급을 기다리는 사이에 명부에서 빠졌을 수 있다
       const still = await this.prisma.electorateEntry.findUnique({ where: { electionId_studentId: { electionId, studentId } }, select: { ineligibleAt: true } });
@@ -144,6 +165,8 @@ export class VotingService {
           });
         }
         const entry = found ?? (await tx.electorateEntry.findUniqueOrThrow({ where: { electionId_studentId: { electionId, studentId } } }));
+        // 한 계정은 한 선거에서 선거인 한 명의 자리만 쓴다 (issueToken 과 같은 규칙)
+        if (await claimedByAccount(tx, electionId, user.id, studentId)) throw forbidden("이 계정으로 이미 이 선거에 참여했습니다.", "ACCOUNT_ALREADY_ISSUED");
         // 제외되지 않았고 다른 계정이 이미 쓴 행이 아닐 때만 표를 받는다
         const claimed = await tx.electorateEntry.updateMany({
           where: { id: entry.id, ineligibleAt: null, OR: [{ userId: null }, { userId: user.id }] },
