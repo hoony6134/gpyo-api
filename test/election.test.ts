@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { checkToken, type ElectionJson, electionKey, issuerKey, token as blindToken, tokenMessage, trusteeKeygen, verifyBoard } from "gpyo-crypto";
-import { HttpBoxClient } from "../src/box/box-client.js";
+import { HttpBoxClient, signedMessageV2, signRequestV2 } from "../src/box/box-client.js";
 import { loadConfig } from "../src/common/config.js";
 import { openIssuerSecret } from "../src/elections/issuer-key.js";
 import { blindedFor, type Ctx, type Draft, freeze, obtainToken, type Org, setupDraft, setupOrg, sid, startApp, testEnv } from "./helpers.js";
@@ -497,6 +497,75 @@ describe("선거: 그 밖의 규칙", () => {
       },
     });
     assert.equal(r.status, 404);
+  });
+});
+
+describe("투표함 호출 서명 v2 (BOX_ID 를 넣었을 때)", () => {
+  // gpyo-box 와 함께 쓰는 시험 벡터: 비밀키는 0x01 을 32번, aud 는 https://box.gpyo.test, 시각은 1798761600000
+  const key = new Uint8Array(32).fill(1);
+  const aud = "https://box.gpyo.test";
+
+  it("받는 곳·메서드와 경로·시각·순번 다섯 줄 뒤에 본문을 붙여 서명한다 (투표함과 같은 시험 벡터)", () => {
+    assert.equal(Buffer.from(ed25519.getPublicKey(key)).toString("hex"), "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c");
+    assert.equal(
+      signRequestV2(key, aud, "POST", "/internal/elections/abc/seal", "1798761600000", "7", ""),
+      "58b176389e74f17e68bcdde2a18724c049515329f1925ca4f592b162ae3ddb9fbec6a0b0f3fec3e0431bf2126e0545ff0521be03523a92bfb37e817c45ccda04",
+    );
+    assert.equal(
+      signRequestV2(key, aud, "PUT", "/internal/elections/abc", "1798761600000", "8", '{"a":1}'),
+      "cda90029403dbf068bf03017470c1211f545dfa0e0ec0da6b01acc38283817139e14395b175223087032e88845a2d63749b1303fe53a06e4979895d3758b6709",
+    );
+    assert.equal(Buffer.from(signedMessageV2(aud, "post", "/internal/elections/abc/seal", "1798761600000", "7", "")).length, 89);
+  });
+
+  it("보낼 때마다 순번이 늘고, 순번이 뒤처졌다는 답을 받으면 더 큰 순번으로 새로 서명해 다시 보낸다", async () => {
+    const seen: { url: string; ts: string; seq: string; sig: string; raw: Buffer }[] = [];
+    let stale = 1;
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        seen.push({ url: req.url!, ts: String(req.headers["x-gpyo-timestamp"] ?? ""), seq: String(req.headers["x-gpyo-seq"] ?? ""), sig: String(req.headers["x-gpyo-signature"] ?? ""), raw: Buffer.concat(chunks) });
+        res.setHeader("content-type", "application/json");
+        if (req.url!.endsWith("/seal") && stale-- > 0) {
+          // 다른 인스턴스가 훨씬 큰 순번을 먼저 썼다
+          res.statusCode = 409;
+          res.setHeader("x-gpyo-seq", "9000000000000000");
+          res.end(JSON.stringify({ code: "STALE_SEQUENCE", message: "순번이 뒤처졌습니다." }));
+        } else res.end("{}");
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const config = loadConfig(testEnv({ BOX_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`, BOX_ID: aud }));
+      const client = new HttpBoxClient(config);
+      const pub = ed25519.getPublicKey(config.boxSigningKey);
+      const body = { election: { id: "e1", title: "t", contests: [], issuerKey: { n: "1", e: "3" }, trustees: [], allowRevote: false }, opensAt: "2027-01-01T00:00:00.000Z", closesAt: "2027-01-02T00:00:00.000Z" };
+      await client.registerElection("e1", body);
+      await client.registerElection("e1", body);
+      await client.seal("e1");
+      await client.getHead("e1").catch(() => null);
+
+      const verify = (s: (typeof seen)[number], method: string) =>
+        ed25519.verify(Buffer.from(s.sig, "hex"), Buffer.concat([Buffer.from(`gpyo-internal/v2\n${aud}\n${method} ${s.url}\n${s.ts}\n${s.seq}\n`), s.raw]), pub);
+      const [put1, put2, seal1, seal2, get] = seen;
+      assert.ok(verify(put1, "PUT") && verify(put2, "PUT") && verify(seal1, "POST") && verify(seal2, "POST"));
+      assert.match(put1.ts, /^[1-9][0-9]{12,13}$/);
+      assert.ok(Math.abs(Number(put1.ts) - Date.now()) < 60_000);
+      // 같은 내용의 요청도 서명이 다르다: 가로챈 요청을 그대로 다시 보낼 수 없다
+      assert.ok(Number(put2.seq) > Number(put1.seq));
+      assert.notEqual(put2.sig, put1.sig);
+      // 다른 투표함(aud 가 다른 곳)에서는 같은 서명이 맞지 않는다
+      assert.ok(!ed25519.verify(Buffer.from(put1.sig, "hex"), Buffer.concat([Buffer.from(`gpyo-internal/v2\nhttps://staging.gpyo.test\nPUT ${put1.url}\n${put1.ts}\n${put1.seq}\n`), put1.raw]), pub));
+      // 순번이 뒤처졌다는 답: 알려 준 값보다 큰 순번으로 새로 서명해 한 번 더 보냈다
+      assert.equal(seal2.seq, "9000000000000001");
+      assert.notEqual(seal2.sig, seal1.sig);
+      // 공개 경로에는 서명 헤더를 붙이지 않는다
+      assert.deepEqual([get.sig, get.ts, get.seq], ["", "", ""]);
+      await assert.rejects(async () => loadConfig(testEnv({ BOX_ID: "bad id" })), /BOX_ID/);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
   });
 });
 
