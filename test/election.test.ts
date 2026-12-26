@@ -421,7 +421,7 @@ describe("선거: 그 밖의 규칙", () => {
       { studentId: sid(2), name: "이지스트", category: "I" },
       { studentId: sid(3), name: "박지스트", category: "G" },
     ];
-    const d = await setupDraft(ctx, org, { members, categoryFilter: "G", trustees: 1, opensInMs: -HOUR });
+    const d = await setupDraft(ctx, org, { members, categoryFilter: "G", trustees: 2, opensInMs: -HOUR });
     const election = await freeze(ctx, org, d);
     const entries = await ctx.prisma.electorateEntry.findMany({ where: { electionId: d.electionId }, orderBy: { studentId: "asc" } });
     assert.deepEqual(entries.map((e) => e.studentId), [sid(1), sid(3)]);
@@ -432,7 +432,7 @@ describe("선거: 그 밖의 규칙", () => {
   });
 
   it("확정 뒤 원본 명단을 바꿔도 선거인 명부는 그대로다", async () => {
-    const d = await setupDraft(ctx, org, { count: 3, trustees: 1 });
+    const d = await setupDraft(ctx, org, { count: 3, trustees: 2 });
     await freeze(ctx, org, d);
     const v2 = await ctx.call("POST", `/groups/${d.groupId}/versions`, { token: org.orgAdmin.token, body: { rows: [{ studentId: sid(50), name: "새사람" }] } });
     assert.equal(v2.status, 201);
@@ -440,7 +440,7 @@ describe("선거: 그 밖의 규칙", () => {
   });
 
   it("조기 종료를 허용하지 않은 선거는 닫을 수 없다", async () => {
-    const d = await setupDraft(ctx, org, { count: 3, trustees: 1, opensInMs: -HOUR });
+    const d = await setupDraft(ctx, org, { count: 3, trustees: 2, opensInMs: -HOUR });
     await freeze(ctx, org, d);
     const r = await ctx.call("POST", `/elections/${d.electionId}/close`, { token: org.orgAdmin.token });
     assert.equal(r.status, 409);
@@ -448,7 +448,7 @@ describe("선거: 그 밖의 규칙", () => {
   });
 
   it("종료 시각이 지나면 저절로 CLOSED 가 되고 발급이 멈춘다", async () => {
-    const d = await setupDraft(ctx, org, { count: 3, trustees: 1, opensInMs: -HOUR, durationMs: 2 * HOUR });
+    const d = await setupDraft(ctx, org, { count: 3, trustees: 2, opensInMs: -HOUR, durationMs: 2 * HOUR });
     const election = await freeze(ctx, org, d);
     const u = await ctx.login(sid(1));
     assert.equal((await ctx.call("GET", `/elections/${d.electionId}`, { token: u.token })).body.status, "OPEN");
@@ -484,7 +484,7 @@ describe("선거: 그 밖의 규칙", () => {
 
   it("다른 조직의 명단으로는 선거를 만들 수 없다", async () => {
     const other = await ctx.call("POST", "/orgs", { token: org.admin.token, body: { slug: "council", name: "총학생회" } });
-    const d = await setupDraft(ctx, org, { count: 3, trustees: 1 });
+    const d = await setupDraft(ctx, org, { count: 3, trustees: 2 });
     await ctx.call("POST", "/grants", { token: org.admin.token, body: { userId: org.orgAdmin.id, role: "ORG_ADMIN", resourceType: "ORGANIZATION", resourceId: other.body.id } });
     const r = await ctx.call("POST", `/orgs/${other.body.id}/elections`, {
       token: org.orgAdmin.token,

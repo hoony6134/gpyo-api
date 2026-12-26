@@ -162,7 +162,7 @@ describe("기명투표", () => {
   });
 
   it("비밀투표에는 기명 경로가 없다: 표를 받지도, 기록을 보여 주지도 않는다", async () => {
-    const d = await setupDraft(ctx, org, { count: 4, trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR });
+    const d = await setupDraft(ctx, org, { count: 4, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR });
     const election = await freeze(ctx, org, d);
     const E = `/elections/${d.electionId}`;
     const v = await voter(1);

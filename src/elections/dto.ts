@@ -304,6 +304,12 @@ export class ClosingDto {
   @ApiProperty({ format: "date-time", description: "투표함에서 이 값을 읽어 적은 시각" }) recordedAt!: Date;
 }
 
+export class TrusteeKeyDto {
+  @ApiProperty({ description: "위원 번호(0부터)" }) index!: number;
+  @ApiPropertyOptional({ description: "위원의 이름. 로그인해서 이 선거를 볼 수 있는 사람에게만 온다(로그인 없이 보는 마감 공고에는 빠진다)" }) name?: string;
+  @ApiProperty({ type: String, nullable: true, description: "위원 키의 지문 = SHA-256('gpyo/trustee-key|' + 공개키 16진). 아직 키를 내지 않았으면 null" }) keyFingerprint!: string | null;
+}
+
 export class ClosingResponse {
   @ApiProperty() id!: string;
   @ApiProperty() status!: string;
@@ -311,6 +317,8 @@ export class ClosingResponse {
   @ApiProperty({ type: KeyModeDto, nullable: true, description: "개표 위원 키의 방식과 위원 수. 기명투표면 null" }) keyMode!: KeyModeDto | null;
   @ApiProperty({ type: String, nullable: true, description: "선거 공개키 (16진)" }) publicKey!: string | null;
   @ApiProperty({ type: ClosingDto, nullable: true, description: "마감 공고. 투표가 끝나기 전이거나 투표함에서 아직 읽지 못했으면 null" }) closing!: ClosingDto | null;
+  @ApiProperty({ type: String, nullable: true, description: "선거 정의의 지문 = SHA-256('gpyo/election|' + 키를 정렬한 ElectionJson). 기명투표면 null" }) electionFingerprint!: string | null;
+  @ApiProperty({ type: [TrusteeKeyDto], description: "개표 위원의 번호와 키 지문 (이름 없음). 기명투표면 빈 배열" }) trustees!: TrusteeKeyDto[];
 }
 
 export class KeygenVerdictDto {
@@ -421,6 +429,8 @@ export class ElectionDetail {
   @ApiProperty({ type: KeyModeDto, nullable: true, description: "개표 위원 키의 방식과 위원 수. 기명투표면 null" }) keyMode!: KeyModeDto | null;
   @ApiProperty({ type: String, nullable: true, description: "선거 공개키 (16진). 전원 방식은 확정한 뒤, 문턱 방식은 키 절차가 끝난 뒤에 정해진다" }) publicKey!: string | null;
   @ApiProperty({ type: ClosingDto, nullable: true, description: "마감 공고. 투표가 끝난 뒤 투표함에서 읽어 적은 게시판의 기록 수와 마지막 체인 해시" }) closing!: ClosingDto | null;
+  @ApiProperty({ type: String, nullable: true, description: "선거 정의의 지문 = SHA-256('gpyo/election|' + 키를 정렬한 ElectionJson). 확정 전이거나 기명투표면 null" }) electionFingerprint!: string | null;
+  @ApiProperty({ type: [TrusteeKeyDto], description: "누가 표를 열 수 있는가: 개표 위원의 번호, 이름, 키 지문. 기명투표면 빈 배열" }) trustees!: TrusteeKeyDto[];
   @ApiProperty({ type: MeInElection }) me!: MeInElection;
 }
 

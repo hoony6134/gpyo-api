@@ -16,7 +16,7 @@ describe("선거별 권한", () => {
   after(() => ctx.close());
 
   const open = async () => {
-    const d = await setupDraft(ctx, org, { count: 4, trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR, rules: { revote: false, allowEarlyClose: true } });
+    const d = await setupDraft(ctx, org, { count: 4, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, rules: { revote: false, allowEarlyClose: true } });
     await freeze(ctx, org, d);
     return { d, E: `/elections/${d.electionId}` };
   };

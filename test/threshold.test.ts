@@ -296,7 +296,7 @@ describe("문턱 방식의 개표 위원 키", () => {
     });
 
     it("방식을 바꾸면 맡겨 둔 키를 지운다", async () => {
-      const d = await setupDraft(ctx, org, { count: 3, trustees: 1, opensInMs: -HOUR, contests: YES_NO });
+      const d = await setupDraft(ctx, org, { count: 3, trustees: 2, opensInMs: -HOUR, contests: YES_NO });
       const me = d.trustees[0];
       const vault = (await ctx.call("GET", "/me/key-vault", { token: me.token })).body;
       if (!vault.phrase) await ctx.call("PUT", "/me/key-vault", { token: me.token, body: { expect: { passkeyGen: 0, phraseGen: 0 }, phrase: { publicKey: b64u(32) }, escrows: [] } });
@@ -389,7 +389,11 @@ describe("문턱 방식의 개표 위원 키", () => {
     it("마감 공고: 끝난 뒤의 기록 수와 체인 해시를 한 번 적어 두고 누구에게나 보여 준다", async () => {
       const { d, election } = await closed();
       const before = await ctx.call("GET", `${E(d)}/closing`);
-      assert.deepEqual(before.body, { id: d.electionId, status: "OPEN", visibility: "PUBLIC", keyMode: { mode: "THRESHOLD", threshold: 2, trustees: 3 }, publicKey: electionPublicKey(election), closing: null });
+      const { electionFingerprint, trustees: holders, ...rest } = before.body;
+      assert.deepEqual(rest, { id: d.electionId, status: "OPEN", visibility: "PUBLIC", keyMode: { mode: "THRESHOLD", threshold: 2, trustees: 3 }, publicKey: electionPublicKey(election), closing: null });
+      // 로그인 없이 보는 공고: 선거 정의의 지문과 위원 키의 지문만 있고 이름은 없다
+      assert.match(electionFingerprint, /^[0-9a-f]{64}$/);
+      assert.deepEqual(holders.map((h: Record<string, unknown>) => Object.keys(h).sort()), [["index", "keyFingerprint"], ["index", "keyFingerprint"], ["index", "keyFingerprint"]]);
       assert.equal((await close(d)).status, 200);
       const board = ctx.box.boards.get(d.electionId)!;
       const head = board.entries.at(-1)!.chainHash;

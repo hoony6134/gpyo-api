@@ -85,7 +85,7 @@ describe("초안 파기와 위원 다시 지정", () => {
   });
 
   it("확정한 선거는 파기할 수 없고, 권한이 없는 사람도 할 수 없다", async () => {
-    const d = await setupDraft(ctx, org, { count: 4, trustees: 1 });
+    const d = await setupDraft(ctx, org, { count: 4, trustees: 2 });
     const observer = await member(ctx, org, 710, "OBSERVER");
     const reviewer = await member(ctx, org, 711, "ELIGIBILITY_REVIEWER");
     for (const who of [observer, reviewer, d.trustees[0], await ctx.login(sid(1))]) {
@@ -122,7 +122,7 @@ describe("초안 파기와 위원 다시 지정", () => {
 
   it("파기와 확정이 동시에 와도 하나만 된다", async () => {
     for (let round = 0; round < 3; round++) {
-      const d = await setupDraft(ctx, org, { count: 4, trustees: 1 });
+      const d = await setupDraft(ctx, org, { count: 4, trustees: 2 });
       await submitKey(d, 0);
       const [del, frz] = await Promise.all([ctx.call("DELETE", E(d), { token: t }), ctx.call("POST", `${E(d)}/freeze`, { token: t })]);
       const n = (await left(d)).election;
@@ -241,7 +241,7 @@ describe("투표율 마일스톤", () => {
 
   it("개표 기준이 없어도 투표율 페이지에 마일스톤이 나오고, 개표를 막지 않는다", async () => {
     const d = await setupDraft(ctx, org, {
-      count: 40, trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0,
+      count: 40, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0,
       rules: { revote: false, milestones: [{ percent: 5, label: "목표" }, { percent: 2.5 }, { percent: 50 }] },
     });
     const election = await freeze(ctx, org, d);
@@ -269,7 +269,7 @@ describe("투표율 마일스톤", () => {
 
   it("선거인이 적으면 남은 사람 수를, 마감 후에만 공개하면 도달 여부를 알리지 않는다", async () => {
     const small = await setupDraft(ctx, org, {
-      count: 10, trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 10,
+      count: 10, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 10,
       rules: { revote: false, quorum: { enabled: true, turnoutPct: 30 }, milestones: [{ percent: 50 }] },
     });
     await freeze(ctx, org, small);
@@ -278,13 +278,13 @@ describe("투표율 마일스톤", () => {
     assert.equal(a.body.quorumPct, 30);
 
     const hidden = await setupDraft(ctx, org, {
-      count: 40, trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR, turnoutVisibility: "PUBLIC", turnoutRefreshMin: -1,
+      count: 40, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, turnoutVisibility: "PUBLIC", turnoutRefreshMin: -1,
       rules: { revote: false, milestones: [{ percent: 50 }] },
     });
     await freeze(ctx, org, hidden);
     const b = await ctx.call("GET", `/elections/${hidden.electionId}/turnout`);
     assert.deepEqual(b.body.milestones, [{ percent: 50, reached: null }]);
-    const none = await setupDraft(ctx, org, { count: 40, trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0 });
+    const none = await setupDraft(ctx, org, { count: 40, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0 });
     await freeze(ctx, org, none);
     assert.equal("milestones" in (await ctx.call("GET", `/elections/${none.electionId}/turnout`)).body, false);
   });

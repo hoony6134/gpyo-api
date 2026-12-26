@@ -29,13 +29,13 @@ describe("투표 시작 전 선거인 명부 수정", () => {
   ];
   /** 확정했고 한 시간 뒤에 열리는 선거 */
   const frozen = async (o: Parameters<typeof setupDraft>[2] = {}) => {
-    const d = await setupDraft(ctx, org, { members, trustees: 1, opensInMs: HOUR, durationMs: 10 * HOUR, ...o });
+    const d = await setupDraft(ctx, org, { members, trustees: 2, opensInMs: HOUR, durationMs: 10 * HOUR, ...o });
     const election = await freeze(ctx, org, d);
     return { d, election, E: `/elections/${d.electionId}` };
   };
 
   it("초안: 명단에서 미리 떠서 고칠 수 있고, 확정하면 고친 명부가 그대로 굳는다", async () => {
-    const d = await setupDraft(ctx, org, { members, trustees: 1, opensInMs: HOUR, durationMs: 10 * HOUR });
+    const d = await setupDraft(ctx, org, { members, trustees: 2, opensInMs: HOUR, durationMs: 10 * HOUR });
     const first = await list(d);
     assert.deepEqual(
       { status: first.body.status, snapshot: first.body.snapshot, electorate: first.body.electorate, editable: first.body.editable, need: first.body.requiredApprovals },
@@ -74,7 +74,7 @@ describe("투표 시작 전 선거인 명부 수정", () => {
   });
 
   it("초안: 명단이나 분류 조건을 바꾸면 미리 뜬 명부를 버리고, 비운 명부로는 확정할 수 없다", async () => {
-    const d = await setupDraft(ctx, org, { members, trustees: 1 });
+    const d = await setupDraft(ctx, org, { members, trustees: 2 });
     await edit(d, { op: "RETAKE" });
     assert.equal((await entries(d)).length, 4);
     assert.equal((await ctx.call("PATCH", `/elections/${d.electionId}`, { token: t, body: { title: "제목만" } })).status, 200);

@@ -48,9 +48,13 @@ describe("단체 없이 만드는 투표", () => {
     assert.deepEqual(admin.body.org, { name: "김지스트", verified: false, personal: true });
     assert.equal((await ctx.call("PATCH", E, { token: u.token, body: { title: "축제 이름" } })).status, 200);
 
+    // 만든 사람 혼자서는 표를 열 수 없어야 한다: 위원이 한 명이거나, 만든 사람만 위원이면 확정되지 않는다
     const trustee = await person("박위원");
-    assert.equal((await ctx.call("PUT", `${E}/trustees`, { token: u.token, body: { userIds: [trustee.id] } })).status, 200);
-    assert.equal((await ctx.call("POST", `${E}/trustees/me/key`, { token: trustee.token, body: trusteeKeygen(id, 0).pub })).status, 200);
+    assert.equal((await ctx.call("PUT", `${E}/trustees`, { token: u.token, body: { userIds: [u.id] } })).status, 200);
+    assert.equal((await ctx.call("POST", `${E}/trustees/me/key`, { token: u.token, body: trusteeKeygen(id, 0).pub })).status, 200);
+    assert.equal((await ctx.call("POST", `${E}/freeze`, { token: u.token })).body.code, "TOO_FEW_TRUSTEES");
+    assert.equal((await ctx.call("PUT", `${E}/trustees`, { token: u.token, body: { userIds: [u.id, trustee.id] } })).status, 200);
+    assert.equal((await ctx.call("POST", `${E}/trustees/me/key`, { token: trustee.token, body: trusteeKeygen(id, 1).pub })).status, 200);
     await freeze(u.token, id);
 
     const voter = await person("이유권");

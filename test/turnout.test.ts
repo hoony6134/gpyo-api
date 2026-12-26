@@ -17,7 +17,7 @@ describe("투표율 페이지", () => {
 
   /** 이미 투표 중인 선거를 만든다 */
   const open = async (o: Parameters<typeof setupDraft>[2]): Promise<{ d: Draft; election: ElectionJson; path: string }> => {
-    const d = await setupDraft(ctx, org, { trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR, ...o });
+    const d = await setupDraft(ctx, org, { trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, ...o });
     const election = await freeze(ctx, org, d);
     return { d, election, path: `/elections/${d.electionId}/turnout` };
   };
@@ -129,7 +129,7 @@ describe("투표율 페이지", () => {
   });
 
   it("선거인 30명 미만이면 실시간 공개로는 확정할 수 없다", async () => {
-    const d = await setupDraft(ctx, org, { count: 29, trustees: 1, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0 });
+    const d = await setupDraft(ctx, org, { count: 29, trustees: 2, turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0 });
     await assert.rejects(freeze(ctx, org, d), /TURNOUT_REALTIME_TOO_SMALL/);
     // 공개하지 않는 선거라면 상관없다
     assert.equal((await ctx.call("PATCH", `/elections/${d.electionId}`, { token: org.orgAdmin.token, body: { turnoutVisibility: "NONE" } })).status, 200);
@@ -137,7 +137,7 @@ describe("투표율 페이지", () => {
   });
 
   it("확정 전(초안)에는 투표율 페이지가 없다", async () => {
-    const d = await setupDraft(ctx, org, { count: 40, trustees: 1, turnoutVisibility: "PUBLIC" });
+    const d = await setupDraft(ctx, org, { count: 40, trustees: 2, turnoutVisibility: "PUBLIC" });
     assert.equal((await ctx.call("GET", `/elections/${d.electionId}/turnout`)).status, 404);
     assert.equal((await ctx.call("GET", "/elections/no-such-election/turnout")).status, 404);
   });

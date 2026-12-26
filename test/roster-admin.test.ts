@@ -47,7 +47,7 @@ async function finish(ctx: Ctx, org: Org, d: Draft, voters: number[]) {
   return election;
 }
 
-const runnable = { opensInMs: -HOUR, trustees: 1, rules: { revote: false, allowEarlyClose: true }, contests: [{ title: "안건", type: "YES_NO" }] };
+const runnable = { opensInMs: -HOUR, trustees: 2, rules: { revote: false, allowEarlyClose: true }, contests: [{ title: "안건", type: "YES_NO" }] };
 
 describe("명단 이름 바꾸기", () => {
   let ctx: Ctx;
@@ -135,7 +135,7 @@ describe("명단 이름 바꾸기", () => {
   });
 
   it("이름을 바꿔도 확정된 선거의 명부 해시·선거 정의·선거인 명부는 그대로고, 초안은 같은 명단을 가리킨다", async () => {
-    const frozen = await setupDraft(ctx, org, { count: 4, trustees: 1, name: "확정에 쓴 명단" });
+    const frozen = await setupDraft(ctx, org, { count: 4, trustees: 2, name: "확정에 쓴 명단" });
     const election = await freeze(ctx, org, frozen);
     const draft = await ctx.call("POST", `/orgs/${org.orgId}/elections`, { token: org.orgAdmin.token, body: electionBody(ctx, frozen.versionId) });
     assert.equal(draft.status, 201);
@@ -276,7 +276,7 @@ describe("명단 삭제", () => {
   });
 
   it("아직 시작하지 않은 확정 선거(FROZEN)도 막는다", async () => {
-    const d = await setupDraft(ctx, org, { count: 3, trustees: 1, name: "곧 열릴 선거의 명단" });
+    const d = await setupDraft(ctx, org, { count: 3, trustees: 2, name: "곧 열릴 선거의 명단" });
     await freeze(ctx, org, d);
     const r = await del(d.groupId);
     assert.equal(r.status, 409);

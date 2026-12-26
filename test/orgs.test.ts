@@ -163,7 +163,7 @@ describe("단체 만들기와 확인된 단체", () => {
   });
 
   it("선거 목록과 상세에 단체 이름과 확인 여부가 온다", async () => {
-    const d: Draft = await setupDraft(ctx, org, { count: 3, trustees: 1 });
+    const d: Draft = await setupDraft(ctx, org, { count: 3, trustees: 2 });
     await freeze(ctx, org, d);
     const voter = await ctx.login(sid(1));
     const item = (await ctx.call("GET", "/elections", { token: voter.token })).body.find((e: { id: string }) => e.id === d.electionId);

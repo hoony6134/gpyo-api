@@ -363,7 +363,7 @@ describe("개표 위원 키 보관소", () => {
     assert.equal((await ctx.call("PUT", esc(d2), { token: B().token, body: b })).body.code, "ESCROW_READ_ONLY");
 
     // 미개표 종결: 바로 지운다
-    const d3 = await setupDraft(ctx, org, { trustees: 1 });
+    const d3 = await setupDraft(ctx, org, { trustees: 2 });
     const k = trusteeKeygen(d3.electionId, 0);
     assert.equal((await ctx.call("PUT", esc(d3), { token: A().token, body: { expect: { passkeyGen: 3, phraseGen: 2 }, h: k.pub.h, passkey: passkeyWrap(), phrase: phraseWrap() } })).status, 200);
     await ctx.prisma.election.update({ where: { id: d3.electionId }, data: { status: "CLOSED_UNOPENED" } });

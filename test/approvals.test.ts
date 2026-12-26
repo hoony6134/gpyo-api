@@ -21,7 +21,7 @@ describe("다자 승인", () => {
   after(() => ctx.close());
 
   const open = async (o: Parameters<typeof setupDraft>[2] = {}) => {
-    const d = await setupDraft(ctx, org, { count: 4, trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR, ...o });
+    const d = await setupDraft(ctx, org, { count: 4, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, ...o });
     const election = await freeze(ctx, org, d);
     return { d, election, E: `/elections/${d.electionId}` };
   };

@@ -12,7 +12,7 @@ const CONTESTS = [
   { title: "회칙 개정", type: "YES_NO" },
 ];
 
-type Made = { id: string; E: string; x: string; election: ElectionJson };
+type Made = { id: string; E: string; xs: string[]; election: ElectionJson };
 
 describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
   let ctx: Ctx;
@@ -33,7 +33,7 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
       electorateMode: "OPEN", electorateTotal: 40, electorateNote: NOTE, ...o,
     };
   };
-  /** 투표 중인 명부 없는 선거. 개표 위원은 한 명. */
+  /** 투표 중인 명부 없는 선거. 개표 위원은 두 명(관리 권한이 없는 사람들). */
   const open = async (o: Record<string, unknown> = {}): Promise<Made> => {
     const el = await ctx.call("POST", `/orgs/${org.orgId}/elections`, { token: t, body: draftBody(o) });
     assert.equal(el.status, 201, JSON.stringify(el.body));
@@ -41,15 +41,19 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
     const E = `/elections/${id}`;
     if (o.ballotType === "OPEN") {
       assert.equal((await ctx.call("POST", `${E}/freeze`, { token: t })).status, 200);
-      return { id, E, x: "", election: null as unknown as ElectionJson };
+      return { id, E, xs: [], election: null as unknown as ElectionJson };
     }
-    const trustee = await ctx.login(sid(900), "위원0");
-    assert.equal((await ctx.call("PUT", `${E}/trustees`, { token: t, body: { userIds: [trustee.id] } })).status, 200);
-    const k = trusteeKeygen(id, 0);
-    assert.equal((await ctx.call("POST", `${E}/trustees/me/key`, { token: trustee.token, body: k.pub })).status, 200);
+    const trustees = [await ctx.login(sid(900), "위원0"), await ctx.login(sid(901), "위원1")];
+    assert.equal((await ctx.call("PUT", `${E}/trustees`, { token: t, body: { userIds: trustees.map((x) => x.id) } })).status, 200);
+    const xs: string[] = [];
+    for (const [i, trustee] of trustees.entries()) {
+      const k = trusteeKeygen(id, i);
+      xs.push(k.x);
+      assert.equal((await ctx.call("POST", `${E}/trustees/me/key`, { token: trustee.token, body: k.pub })).status, 200);
+    }
     const fr = await ctx.call("POST", `${E}/freeze`, { token: t });
     assert.equal(fr.status, 200, JSON.stringify(fr.body));
-    return { id, E, x: k.x, election: ctx.box.registered.get(id)!.election };
+    return { id, E, xs, election: ctx.box.registered.get(id)!.election };
   };
   const vote = async (m: Made, n: number, choices = [0, 0]) => {
     const u = await ctx.login(sid(n), `학생${n}`);
@@ -250,7 +254,7 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
     assert.equal((await ctx.call("GET", `${m.E}/participants/summary`)).status, 401, "공표 전에는 로그인이 필요하다");
     assert.equal((await ctx.call("GET", `${m.E}/participants/summary`, { token: outsider.token })).status, 403);
     assert.equal((await ctx.call("POST", `${m.E}/tally/release`, { token: t })).status, 200);
-    ctx.box.decrypt(m.id, [m.x]);
+    ctx.box.decrypt(m.id, m.xs);
     const tally = await ctx.call("POST", `${m.E}/tally`, { token: t });
     assert.equal(tally.status, 200, JSON.stringify(tally.body));
     const stored = await ctx.call("GET", `${m.E}/tally`, { token: t });

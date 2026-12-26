@@ -16,7 +16,7 @@ describe("이의신청과 수동 승인", () => {
 
   /** 투표 중인 선거. 선거인은 sid(1)..sid(count) */
   const open = async (o: Parameters<typeof setupDraft>[2] = {}): Promise<{ d: Draft; election: ElectionJson; base: string }> => {
-    const d = await setupDraft(ctx, org, { trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR, ...o });
+    const d = await setupDraft(ctx, org, { trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, ...o });
     const election = await freeze(ctx, org, d);
     return { d, election, base: `/elections/${d.electionId}/eligibility-requests` };
   };
@@ -255,7 +255,7 @@ describe("이의신청과 수동 승인", () => {
 
   it("기간: 확정 전에는 신청할 수 없고, 투표 전에는 승인할 수 있고, 투표가 끝나면 승인할 수 없다", async () => {
     // 확정 전
-    const draft = await setupDraft(ctx, org, { trustees: 1 });
+    const draft = await setupDraft(ctx, org, { trustees: 2 });
     const applicant = await ctx.login(sid(130));
     const early = await ctx.call("POST", `/elections/${draft.electionId}/eligibility-requests`, { token: applicant.token, body: { reason: "미리" } });
     assert.equal(early.status, 409);

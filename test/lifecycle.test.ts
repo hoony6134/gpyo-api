@@ -19,7 +19,7 @@ describe("연장·개표 기준·종결", () => {
 
   /** 투표 중인 선거(선거인 4명, 10시간). 반환한 vote(n) 은 n번째 선거인이 투표권을 받고 표를 낸다. */
   const open = async (o: Parameters<typeof setupDraft>[2] = {}) => {
-    const d = await setupDraft(ctx, org, { count: 4, trustees: 1, opensInMs: -HOUR, durationMs: 10 * HOUR, ...o });
+    const d = await setupDraft(ctx, org, { count: 4, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, ...o });
     const election = await freeze(ctx, org, d);
     const E = `/elections/${d.electionId}`;
     const vote = async (n: number, choices = [0, 0]) => {
@@ -264,7 +264,7 @@ describe("연장·개표 기준·종결", () => {
   });
 
   it("참여 현황: 선거 관리자만, 투표가 시작된 뒤부터, 발급 시각 없이 나가고 볼 때마다 감사에 남는다", async () => {
-    const d0 = await setupDraft(ctx, org, { members: [{ studentId: sid(1), name: "가" }, { studentId: sid(2), name: "나", category: "G" }, { studentId: sid(3), name: "다" }], trustees: 1, opensInMs: HOUR, durationMs: 10 * HOUR });
+    const d0 = await setupDraft(ctx, org, { members: [{ studentId: sid(1), name: "가" }, { studentId: sid(2), name: "나", category: "G" }, { studentId: sid(3), name: "다" }], trustees: 2, opensInMs: HOUR, durationMs: 10 * HOUR });
     const election = await freeze(ctx, org, d0);
     const E = `/elections/${d0.electionId}`;
     // 투표가 시작되기 전에는 볼 것이 없다

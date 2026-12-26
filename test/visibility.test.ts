@@ -51,7 +51,7 @@ describe("선거의 공개 범위", () => {
 
     for (const v of VIS) {
       const d = await setupDraft(ctx, org, {
-        count: 5, trustees: 1, ballotType: "OPEN", turnoutVisibility: "PUBLIC", opensInMs: -HOUR, durationMs: 2 * HOUR,
+        count: 5, trustees: 2, ballotType: "OPEN", turnoutVisibility: "PUBLIC", opensInMs: -HOUR, durationMs: 2 * HOUR,
         contests: [{ title: "회칙 개정", type: "YES_NO" }],
       });
       const E = `/elections/${d.electionId}`;
@@ -201,7 +201,7 @@ describe("선거의 공개 범위", () => {
     const put = (E: string, visibility: string, token = t) => ctx.call("PUT", `${E}/visibility`, { token, body: { visibility } });
 
     it("초안과 확정한 선거: 선거를 고칠 수 있는 사람이 바꾸고, 바꿀 때마다 감사 기록이 남는다", async () => {
-      const d = await setupDraft(ctx, org, { count: 3, trustees: 1 });
+      const d = await setupDraft(ctx, org, { count: 3, trustees: 2 });
       const E = `/elections/${d.electionId}`;
       // 초안: PATCH 로도, 전용 경로로도
       assert.equal((await ctx.call("PATCH", E, { token: t, body: { visibility: "ELECTORATE" } })).status, 200);

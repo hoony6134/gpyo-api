@@ -5,15 +5,17 @@ import { electionKey, type ElectionJson, keyMode, ristretto, scheme, token as bl
 import { AuditService } from "../audit/audit.service.js";
 import type { RequestUser } from "../auth/decorators.js";
 import { BoxClient } from "../box/box-client.js";
+import { canonicalJson, sha256Hex } from "../common/canonical.js";
 import { Clock } from "../common/clock.js";
 import { AppConfig } from "../common/config.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../common/errors.js";
 import { isForeignKeyViolation, PrismaService, type Tx } from "../common/prisma.service.js";
-import { ELECTION_MANAGE_PERMISSIONS, ORG_LOCK_KEY } from "../rbac/permissions.js";
+import { ELECTION_MANAGE_PERMISSIONS, ORG_LOCK_KEY, type Permission } from "../rbac/permissions.js";
 import { grantAllows, RbacService } from "../rbac/rbac.service.js";
 import { contentHash } from "../rosters/roster-parser.js";
 import type {
-  ClosingDto, ClosingResponse, ContestInput, CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, ElectionOrgDto, KeyModeDto, PatchElectionRequest, TrusteeKeyRequest,
+  ClosingDto, ClosingResponse, ContestInput, CreateElectionRequest, ElectionAdminView, ElectionDetail, ElectionListItem, ElectionOrgDto, KeyModeDto, PatchElectionRequest, TrusteeKeyDto,
+  TrusteeKeyRequest,
 } from "./dto.js";
 import { sealIssuerSecret } from "./issuer-key.js";
 import { keygenOf, keygenPublicKey, keygenStatus, MAX_TRUSTEES, MIN_THRESHOLD, orderedKeygen } from "./keygen.js";
@@ -27,6 +29,21 @@ import { APPROVAL_KINDS, effectiveStatus, MAX_APPROVERS, parseMilestones, quorum
 
 /** 선거인이 이보다 적으면 실시간 투표율을 고를 수 없고, 투표율 페이지에서 인원수를 감춘다 (DESIGN 8.7). */
 export const SMALL_ELECTORATE = 30;
+
+/** 비밀투표의 개표 위원 수의 아래 한도. 한 명이면 그 위원 혼자 모든 표를 열 수 있다 (문턱 방식의 MIN_THRESHOLD 와 같은 이유). */
+export const MIN_TRUSTEES = 2;
+
+/**
+ * 개표 위원과 겸하면 안 되는 권한: 위원을 정하거나(초안 수정·확정·권한 부여) 누가 언제 투표했는지 볼 수 있는(참여 현황·명단) 권한.
+ * 이 권한을 가진 위원들만으로 표를 열 수 있으면, 같은 사람이 "누가 투표했는지"와 "그 표의 내용"을 함께 알 수 있다.
+ */
+export const TRUSTEE_CONFLICT_PERMISSIONS: readonly Permission[] = ["election.edit", "election.freeze", "electorate.participation", "turnout.view_names", "grant.manage"];
+
+/** 선거 정의의 지문: SHA-256("gpyo/election|" + 키를 정렬한 JSON). 유권자·위원·참관인이 같은 선거 정의를 보고 있는지 견주는 값이다. */
+export const electionFingerprint = (election: ElectionJson): string => sha256Hex("gpyo/election|" + canonicalJson(election));
+
+/** 위원 키의 지문: SHA-256("gpyo/trustee-key|" + 공개키 16진). 위원이 자기 기기에 보이는 값과 견준다. */
+export const trusteeKeyFingerprint = (publicKey: string): string => sha256Hex("gpyo/trustee-key|" + publicKey);
 
 const S = scheme(ristretto);
 const TX_LONG = { timeout: 60_000, maxWait: 15_000 };
@@ -480,7 +497,21 @@ export class ElectionsService {
           const stage = keygen && keygen.t === t && keygen.n === trustees.length ? keygenStatus(id, keygen).stage : null;
           if (stage === "aborted") throw conflict("KEYGEN_ABORTED", "키 절차가 불만 제기로 무효가 되었습니다. 키 절차를 다시 시작해 주세요.");
           if (stage !== "complete") throw conflict("KEYGEN_INCOMPLETE", "개표 위원 전원이 키 절차를 마쳐야 확정할 수 있습니다.");
-        } else if (trustees.some((t) => !t.publicKey || !t.keyProof)) throw conflict("TRUSTEE_KEYS_MISSING", "개표 위원 전원이 공개키를 내야 확정할 수 있습니다.");
+        } else {
+          // 전원 방식에도 아래 한도를 둔다: 위원이 한 명이면 그 사람이 선거 개인키를 혼자 갖는다
+          if (trustees.length < MIN_TRUSTEES) {
+            throw unprocessable("TOO_FEW_TRUSTEES", `개표 위원은 ${MIN_TRUSTEES}명 이상이어야 합니다. 한 명이면 그 위원 혼자 모든 표를 열 수 있습니다.`);
+          }
+          if (trustees.some((t) => !t.publicKey || !t.keyProof)) throw conflict("TRUSTEE_KEYS_MISSING", "개표 위원 전원이 공개키를 내야 확정할 수 있습니다.");
+        }
+        // 직무 분리: 선거를 관리하거나 참여 현황을 볼 수 있는 위원들만으로는 표를 열 수 없어야 한다.
+        // 전원 방식은 위원 전원이, 문턱 방식은 t 명이 모여야 열리므로, 그런 위원은 그 수보다 적어야 한다.
+        const needed = threshold ? e.keyThreshold! : trustees.length;
+        const perms = await Promise.all(trustees.map((t) => this.rbac.permissionsOn(t.userId, { type: "ELECTION", id })));
+        const managing = perms.filter((p) => TRUSTEE_CONFLICT_PERMISSIONS.some((x) => p.has(x))).length;
+        if (managing >= needed) {
+          throw unprocessable("TRUSTEES_NOT_INDEPENDENT", "선거를 관리하거나 참여 현황을 볼 수 있는 사람들만으로 표를 열 수 있습니다. 이 선거에 관리 권한이 없는 개표 위원을 더 지정해 주세요.");
+        }
       }
 
       // 초안에서 명부를 미리 떠서 고쳐 두었으면 그 명부를 그대로 굳힌다. 아니면 지금 명단에서 뜬다.
@@ -632,10 +663,12 @@ export class ElectionsService {
       await this.audit.append({ actorId: user.id, action: "election.view.denied", resourceType: "ELECTION", resourceId: id });
       throw forbidden("이 선거의 선거인 명부에 없습니다.", "NOT_ELIGIBLE");
     }
-    const [key, closing] = await Promise.all([this.keyInfo(e), this.closingOf(e)]);
+    const [key, closing, trustees] = await Promise.all([this.keyInfo(e), this.closingOf(e), this.trusteeKeys(e, true)]);
+    const frozen = electionJsonOf(e);
     return {
-      id: e.id, title: e.title, election: electionJsonOf(e), status: effectiveStatus(e, this.clock.now()),
+      id: e.id, title: e.title, election: frozen, status: effectiveStatus(e, this.clock.now()),
       keyMode: key.keyMode, publicKey: key.publicKey, closing,
+      electionFingerprint: frozen ? electionFingerprint(frozen) : null, trustees,
       org: orgOf(e.org),
       // 선택지의 순서는 ElectionJson.contests[].options 와 같다. 참고 자료는 여기에만 있고 선거 정의에는 들어가지 않는다.
       contests: e.contests.map((c) => ({
@@ -710,8 +743,26 @@ export class ElectionsService {
     const e = await this.prisma.election.findUnique({ where: { id } });
     // 초안은 공고한 적이 없다
     if (!e || e.frozenAt === null) throw notFound("선거를 찾을 수 없습니다.");
-    const key = await this.keyInfo(e);
-    return { id, status: effectiveStatus(e, this.clock.now()), visibility: e.visibility, keyMode: key.keyMode, publicKey: key.publicKey, closing: await this.closingOf(e) };
+    const [key, trustees] = await Promise.all([this.keyInfo(e), this.trusteeKeys(e, false)]);
+    const frozen = electionJsonOf(e);
+    return {
+      id, status: effectiveStatus(e, this.clock.now()), visibility: e.visibility, keyMode: key.keyMode, publicKey: key.publicKey, closing: await this.closingOf(e),
+      electionFingerprint: frozen ? electionFingerprint(frozen) : null, trustees,
+    };
+  }
+
+  /**
+   * 누가 표를 열 수 있는가: 개표 위원의 번호와 키 지문. 이름은 로그인해서 이 선거를 볼 수 있는 사람(선거인·위원·관리자)에게만 준다.
+   * 로그인 없이 볼 수 있는 마감 공고에는 번호와 지문만 싣는다. 기명투표에는 위원이 없어 빈 배열이다.
+   * 지문의 대상은 위원이 낸 공개키다(전원 방식: 선거 정의의 trustees[i].h, 문턱 방식: 키 절차의 통신 키).
+   */
+  private async trusteeKeys(e: Election, withNames: boolean): Promise<TrusteeKeyDto[]> {
+    if (e.ballotType !== "SECRET") return [];
+    const rows = await this.prisma.trustee.findMany({ where: { electionId: e.id }, orderBy: { index: "asc" }, include: { user: { select: { name: true } } } });
+    return rows.map((t) => ({
+      index: t.index, ...(withNames ? { name: t.user.name } : {}),
+      keyFingerprint: t.publicKey ? trusteeKeyFingerprint(t.publicKey) : null,
+    }));
   }
 
   /** 진행 현황. 표 수와 복호화 제출 여부는 투표함에서 읽는다(읽지 못하면 표 수는 null, 제출 여부는 false). */
