@@ -400,6 +400,9 @@ model ElectorateEntry {
   user       User?        @relation(fields: [userId], references: [id])
 
   tokenIssuedAt DateTime? // 발급 = 투표한 것으로 본다. 어떤 표인지는 알 수 없다
+  /// 발급할 때 받은 가린 값의 SHA-256(16진). 응답을 받지 못한 유권자가 같은 가린 값으로 다시 요청하면 같은 서명을 돌려주는 데만 쓴다.
+  /// 가린 값 자체와 서명은 저장하지 않는다. 마감 공고를 적을 때 지운다.
+  blindedHash   String?
   reissueCount  Int       @default(0)
   /// 사후에 무자격으로 확인된 경우. 표는 빼지 않고 오차로만 센다 (8.6절)
   ineligibleAt     DateTime?

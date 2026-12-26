@@ -4,6 +4,7 @@ import { AuditService } from "../audit/audit.service.js";
 import type { RequestUser } from "../auth/decorators.js";
 import { Clock } from "../common/clock.js";
 import { AppConfig } from "../common/config.js";
+import { sha256Hex } from "../common/canonical.js";
 import { badRequest, conflict, forbidden, notFound, unauthorized } from "../common/errors.js";
 import { isUniqueViolation, PrismaService, type Tx } from "../common/prisma.service.js";
 import type { MyOpenBallot, TurnoutResponse } from "./dto.js";
@@ -43,7 +44,10 @@ export class VotingService {
    * - "아직 받지 않았다"의 확인과 발급 기록은 조건부 UPDATE 한 번으로 한다(tokenIssuedAt IS NULL 인 행만 바뀐다).
    *   적는 값은 발급한 날짜까지만이다(coarseIssuedAt): 정확한 시각은 어디에도 남기지 않는다.
    *   동시에 여러 요청이 와도 한 요청만 행을 바꾸고 나머지는 409 를 받는다.
-   * - 가린 값과 서명은 어디에도 저장하지 않고 로그에도 남기지 않는다. 응답을 받지 못하면 재발급 절차(다음 단계)로만 다시 받을 수 있다.
+   * - 가린 값과 서명은 어디에도 저장하지 않고 로그에도 남기지 않는다. 가린 값의 SHA-256 만 선거인 행에 적어 둔다(blindedHash).
+   * - 응답을 받지 못한 유권자는 같은 가린 값으로 다시 요청하면 같은 서명을 다시 받는다. RSA 블라인드 서명은 같은 입력에 같은 값이
+   *   나오므로 토큰이 늘지 않고, 발급 수도 그대로다. 다른 가린 값으로 다시 요청하면 지금처럼 409 TOKEN_ALREADY_ISSUED 다.
+   *   가린 값은 토큰과 무관하게 고르게 뽑힌 값이라, 그 해시로는 어느 표가 누구 것인지 알 수 없다. 마감하면 지운다.
    * - 감사 로그에는 "이 선거에서 발급이 한 건 있었다"만 남긴다. 누가 받았는지는 선거인 명부의 tokenIssuedAt 에만 있다.
    * - 한 계정(User)은 한 선거에서 선거인 한 명의 투표권만 받는다. 로그인할 때마다 계정의 학번이 ID 토큰의 값으로 바뀌므로,
    *   학번이 달라진 같은 계정이 다른 선거인의 행으로 또 받으려 하면 409 ACCOUNT_ALREADY_ISSUED 로 거절한다.
@@ -78,6 +82,7 @@ export class VotingService {
     const len = Math.ceil(n.toString(2).length / 8);
     if (blindedHex.length !== len * 2) throw badRequest("가린 값의 길이가 발급 키와 맞지 않습니다.", "INVALID_BLINDED");
     const blinded = Uint8Array.from(Buffer.from(blindedHex, "hex"));
+    const blindedHash = sha256Hex(blinded);
 
     const issued = await this.prisma.$transaction<string | null | typeof ACCOUNT_USED>(async (tx) => {
       // 투표 시작 전 명부 수정과 겹치지 않게 선거 행을 공유 잠금으로 잡는다(발급끼리는 서로 막지 않는다)
@@ -88,13 +93,21 @@ export class VotingService {
       const claimed = entry
         ? await tx.electorateEntry.updateMany({
             where: { id: entry.id, tokenIssuedAt: null, ineligibleAt: null },
-            data: { tokenIssuedAt: issuedAt, userId: user.id },
+            data: { tokenIssuedAt: issuedAt, userId: user.id, blindedHash },
           })
         : await tx.electorateEntry.createMany({
-            data: [{ electionId, studentId, name: user.name, source: "LOGIN", userId: user.id, tokenIssuedAt: issuedAt }],
+            data: [{ electionId, studentId, name: user.name, source: "LOGIN", userId: user.id, tokenIssuedAt: issuedAt, blindedHash }],
             skipDuplicates: true,
           });
-      if (claimed.count !== 1) return null;
+      let retry = false;
+      if (claimed.count !== 1) {
+        // 이미 받았다. 같은 계정이 같은 가린 값으로 다시 요청한 것이면 응답을 받지 못한 것이다: 같은 값에 다시 서명해 돌려준다.
+        const mine = await tx.electorateEntry.findUnique({
+          where: { electionId_studentId: { electionId, studentId } }, select: { userId: true, tokenIssuedAt: true, ineligibleAt: true, blindedHash: true },
+        });
+        if (!mine?.tokenIssuedAt || mine.ineligibleAt || mine.userId !== user.id || mine.blindedHash !== blindedHash) return null;
+        retry = true;
+      }
       const key = await tx.issuerKey.findUniqueOrThrow({ where: { electionId } });
       const d = openIssuerSecret(this.config.issuerKek, electionId, key.enc);
       let sig: Uint8Array;
@@ -104,7 +117,8 @@ export class VotingService {
         // 예외가 나가면 트랜잭션이 취소되어 발급 기록도 남지 않는다
         throw badRequest("가린 값이 올바르지 않습니다.", "INVALID_BLINDED");
       }
-      await this.audit.append({ actorId: null, action: "token.issue", resourceType: "ELECTION", resourceId: electionId }, tx);
+      // 다시 준 것은 발급 건수에 넣지 않는다: "token.issue" 의 수는 발급한 투표권의 수와 같아야 한다
+      await this.audit.append({ actorId: null, action: retry ? "token.issue.retry" : "token.issue", resourceType: "ELECTION", resourceId: electionId }, tx);
       return Buffer.from(sig).toString("hex");
     }).catch((err: unknown): typeof ACCOUNT_USED => {
       // 같은 계정의 두 요청이 서로 다른 학번으로 동시에 들어왔다: 인덱스가 늦은 쪽을 막는다

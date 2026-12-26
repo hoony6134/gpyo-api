@@ -750,7 +750,8 @@ export class ElectionsService {
     const rows = await tx.electorateEntry.findMany({ where: { electionId }, orderBy: { studentId: "asc" } });
     if (rows.length === 0) return;
     await tx.electorateEntry.deleteMany({ where: { electionId } });
-    await tx.electorateEntry.createMany({ data: rows });
+    // 다시 받기(멱등 발급)에 쓰던 가린 값의 해시는 마감한 뒤에는 쓸 일이 없다
+    await tx.electorateEntry.createMany({ data: rows.map((r) => ({ ...r, blindedHash: null })) });
   }
 
   /** 키 방식, 선거 공개키, 마감 공고. 공개 범위가 PUBLIC 이면 로그인 없이 볼 수 있다: 위원과 참관인이 서버가 사람마다 다른 값을 주지 않는지 견주는 값이다. */
