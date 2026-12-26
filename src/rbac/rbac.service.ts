@@ -104,6 +104,24 @@ export class RbacService {
     return out;
   }
 
+  /**
+   * 이 자원에서 perms 를 모두 가진 상태가 언제까지 이어지는가. 끝이 없으면 null.
+   * 권한마다 그 권한을 주는 부여 가운데 가장 늦게 끝나는 것을 보고, 그중 가장 이른 시각을 돌려준다.
+   * 갖고 있지 않은 권한은 세지 않는다(가졌는지는 부르는 쪽이 따로 확인한다).
+   */
+  async authorityUntil(userId: string, perms: readonly Permission[], ref: ResourceRef): Promise<Date | null> {
+    const scopes = new Set((await this.chain(ref)).map(key));
+    const grants = (await this.activeGrants(userId)).filter((g) => scopes.has(key({ type: g.resourceType, id: g.resourceId })));
+    let until: Date | null = null;
+    for (const p of perms) {
+      const ends = grants.filter((g) => grantAllows(g, p)).map((g) => g.expiresAt);
+      if (ends.length === 0 || ends.some((t) => t === null)) continue;
+      const last = new Date(Math.max(...ends.map((t) => t!.getTime())));
+      if (until === null || last < until) until = last;
+    }
+    return until;
+  }
+
   async can(userId: string, perm: Permission, ref: ResourceRef): Promise<boolean> {
     return (await this.permissionsOn(userId, ref)).has(perm);
   }

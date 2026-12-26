@@ -9,8 +9,8 @@ import { CurrentUser, RequirePerm, type RequestUser } from "../auth/decorators.j
 import { Clock } from "../common/clock.js";
 import { badRequest, conflict, forbidden, notFound } from "../common/errors.js";
 import { isUniqueViolation, PrismaService, type Tx } from "../common/prisma.service.js";
-import { ELECTION_SCOPE_ROLES, isPermission, ORG_LOCK_KEY, ROLE_PERMISSIONS } from "./permissions.js";
-import { looksLikeOrgId, RbacService } from "./rbac.service.js";
+import { ELECTION_SCOPE_ROLES, isPermission, ORG_LOCK_KEY, type Permission, ROLE_PERMISSIONS, SYSTEM_SCOPE_ROLES } from "./permissions.js";
+import { looksLikeOrgId, RbacService, type ResourceRef } from "./rbac.service.js";
 
 export class CreateOrgRequest {
   @ApiPropertyOptional({ example: "house", description: "주소에 쓰는 짧은 이름 (영문 소문자·숫자·-). 보내지 않으면 서버가 정한다" })
@@ -83,7 +83,7 @@ export class GrantSubjectDto {
 export class GrantListItem extends GrantDto {
   @ApiProperty({ type: GrantSubjectDto, description: "권한을 받은 사람" }) user!: GrantSubjectDto;
   @ApiProperty({
-    type: String, nullable: true, enum: ["LAST_ORG_ADMIN", "LAST_ELECTION_ADMIN"],
+    type: String, nullable: true, enum: ["LAST_ORG_ADMIN", "LAST_ELECTION_ADMIN", "LAST_SYSTEM_ADMIN"],
     description: "지금 회수할 수 없는 이유. 회수할 수 있으면 null",
   }) revokeBlockedBy!: string | null;
 }
@@ -271,15 +271,27 @@ export class AdminController {
     if (body.role && body.resourceType === "ELECTION" && !ELECTION_SCOPE_ROLES.includes(body.role)) {
       throw badRequest("선거 하나에는 선거 관리자, 자격 심사자, 참관인, 감사 역할만 줄 수 있습니다.", "ROLE_NOT_FOR_ELECTION");
     }
+    if (body.role && body.resourceType === "SYSTEM" && !SYSTEM_SCOPE_ROLES.includes(body.role)) {
+      throw badRequest("시스템 범위에는 시스템 관리자와 감사 역할만 줄 수 있습니다.", "ROLE_NOT_FOR_SYSTEM");
+    }
 
     const scopes = await this.rbac.chain({ type: body.resourceType, id: body.resourceId ?? null });
     const target = scopes[0];
     await this.rbac.require(user.id, "grant.manage", target);
 
-    // 자신이 가진 것보다 큰 권한은 줄 수 없다. 예외: 시스템 관리자는 조직 관리자·감사를 지정할 수 있다(그러지 않으면 아무도 시작할 수 없다).
+    // 자기 자신에게는 줄 수 없다: 권한을 넓히거나 기한을 늘리는 일은 다른 사람의 손을 거쳐야 한다.
+    if (body.userId === user.id) {
+      await this.audit.append({
+        actorId: user.id, action: "grant.create.denied", resourceType: target.type, resourceId: target.id,
+        detail: { reason: "SELF", role: body.role ?? null, permission: body.permission ?? null },
+      });
+      throw forbidden("자기 자신에게는 권한을 줄 수 없습니다.", "SELF_GRANT");
+    }
+
+    // 자신이 가진 것보다 큰 권한은 줄 수 없다. 예외는 sysadminMayGrant 에 적은 경우뿐이다(그러지 않으면 아무도 시작할 수 없다).
     const mine = await this.rbac.permissionsOn(user.id, target);
-    const wanted = body.role ? ROLE_PERMISSIONS[body.role] : [body.permission!];
-    const sysadminMay = mine.has("org.create") && (body.role === "ORG_ADMIN" || body.role === "AUDITOR" || body.role === "SYSTEM_ADMIN");
+    const wanted: readonly Permission[] = body.role ? ROLE_PERMISSIONS[body.role] : [body.permission as Permission];
+    const sysadminMay = mine.has("org.create") && !!body.role && (await this.sysadminMayGrant(body.role, target));
     if (!sysadminMay && !wanted.every((p) => mine.has(p))) {
       await this.audit.append({
         actorId: user.id, action: "grant.create.denied", resourceType: target.type, resourceId: target.id,
@@ -290,8 +302,14 @@ export class AdminController {
 
     const subject = await this.prisma.user.findUnique({ where: { id: body.userId } });
     if (!subject) throw notFound("사용자를 찾을 수 없습니다. 한 번 이상 로그인한 사용자만 지정할 수 있습니다.");
-    const expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
-    if (expiresAt && expiresAt <= this.clock.now()) throw badRequest("만료 시각이 이미 지났습니다.");
+    const requested = body.expiresAt ? new Date(body.expiresAt) : null;
+    if (requested && requested <= this.clock.now()) throw badRequest("만료 시각이 이미 지났습니다.");
+    // 기한부 관리자는 "권한을 줄 수 있는 권한"(grant.manage)을 자기 기한 너머로 줄 수 없다: 주는 사람의 기한에 맞춰 줄인다.
+    // 그러지 않으면 잠시 맡은 관리자가 기한 없는 관리자를 세워 두고 계속 남을 수 있다.
+    // 선거 관리자·명단 담당처럼 grant.manage 가 없는 역할은 줄이지 않는다(임시 관리자가 연 선거도 관리자가 남아야 한다).
+    const until = wanted.includes("grant.manage") ? await this.rbac.authorityUntil(user.id, ["grant.manage"], target) : null;
+    const capped = until !== null && (requested === null || requested > until);
+    const expiresAt = capped ? until : requested;
 
     return this.prisma.$transaction(async (tx) => {
       const g = await tx.grant.create({
@@ -302,10 +320,45 @@ export class AdminController {
       });
       await this.audit.append({
         actorId: user.id, action: "grant.create", resourceType: target.type, resourceId: target.id,
-        detail: { grantId: g.id, userId: subject.id, role: g.role, permission: g.permission, expiresAt: expiresAt?.toISOString() ?? null },
+        detail: {
+          grantId: g.id, userId: subject.id, role: g.role, permission: g.permission, expiresAt: expiresAt?.toISOString() ?? null,
+          ...(capped ? { cappedFrom: requested?.toISOString() ?? null } : {}),
+        },
       }, tx);
       return grantDto(g);
     });
+  }
+
+  /**
+   * 시스템 관리자가 자신에게 없는 권한을 줄 수 있는 경우.
+   * - 시스템 범위의 시스템 관리자·감사
+   * - 관리자가 한 명도 없는 단체의 단체 관리자(단체를 처음 세울 때와, 관리자가 사라진 단체를 되살릴 때)
+   *
+   * 이미 관리자가 있는 단체에 관리자를 더하거나 단체·선거·명단에 감사를 붙이는 일은 그 단체의 관리자가 한다.
+   * 시스템 관리자가 남의 단체에 관리자를 꽂아 명부와 선거에 손댈 수 없게 하려는 것이다.
+   */
+  private async sysadminMayGrant(role: Role, target: ResourceRef): Promise<boolean> {
+    if (target.type === "SYSTEM") return role === "SYSTEM_ADMIN" || role === "AUDITOR";
+    if (target.type === "ORGANIZATION" && role === "ORG_ADMIN") return (await this.activeHolders(this.prisma, "ORG_ADMIN", target)).length === 0;
+    return false;
+  }
+
+  /** 이 범위에 이 역할로 지금 유효한 부여 */
+  private activeHolders(db: Tx | PrismaService, role: Role, target: ResourceRef) {
+    const now = this.clock.now();
+    return db.grant.findMany({
+      where: { role, resourceType: target.type, resourceId: target.id, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+      select: { id: true, expiresAt: true },
+    });
+  }
+
+  /**
+   * 이 부여를 회수하면 그 범위를 끝까지 맡을 관리자가 없어지는가: 다른 유효한 관리자가 없거나, 기한 없는 관리자가 이것 하나뿐일 때.
+   * 기한부 관리자만 남기면 그 기한이 지난 뒤 아무도 남지 않는다.
+   */
+  private isLastAdmin(g: { id: string; expiresAt: Date | null }, holders: { id: string; expiresAt: Date | null }[]): boolean {
+    const others = holders.filter((x) => x.id !== g.id);
+    return others.length === 0 || (g.expiresAt === null && !others.some((x) => x.expiresAt === null));
   }
 
   @Get("grants")
@@ -327,7 +380,8 @@ export class AdminController {
     // 회수하면 관리할 사람이 없어지는 권한은 화면에서 미리 막을 수 있게 알려 준다. 실제로 막는 것은 회수할 때다.
     const blocked = new Map<string, string>();
     for (const g of grants) {
-      if (g.role === "ORG_ADMIN" && g.resourceType === "ORGANIZATION" && grants.filter((x) => x.role === "ORG_ADMIN").length === 1) blocked.set(g.id, "LAST_ORG_ADMIN");
+      if (g.role === "ORG_ADMIN" && g.resourceType === "ORGANIZATION" && this.isLastAdmin(g, grants.filter((x) => x.role === "ORG_ADMIN"))) blocked.set(g.id, "LAST_ORG_ADMIN");
+      if (g.role === "SYSTEM_ADMIN" && g.resourceType === "SYSTEM" && this.isLastAdmin(g, grants.filter((x) => x.role === "SYSTEM_ADMIN"))) blocked.set(g.id, "LAST_SYSTEM_ADMIN");
       if (g.role === "ELECTION_ADMIN" && g.resourceType === "ELECTION" && g.resourceId && (await this.otherElectionManagers(this.prisma, g.id, g.resourceId)) === 0) {
         blocked.set(g.id, "LAST_ELECTION_ADMIN");
       }
@@ -366,15 +420,16 @@ export class AdminController {
       if (g.role === "ORG_ADMIN" && g.resourceType === "ORGANIZATION") {
         // 두 관리자가 동시에 서로를 회수해 둘 다 사라지는 일을 막으려고 단체별로 한 줄로 세운다.
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"gpyo/org-admins/" + g.resourceId}))`;
-        const now = this.clock.now();
-        const others = await tx.grant.count({
-          where: {
-            id: { not: g.id }, role: "ORG_ADMIN", resourceType: "ORGANIZATION", resourceId: g.resourceId,
-            revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-          },
-        });
-        if (others === 0) {
+        // 기한 없는 관리자가 하나는 남아야 한다: 기한부 관리자만 남기고 나가면(또는 쫓아내면) 그 기한 뒤에는 아무도 없다.
+        if (this.isLastAdmin(g, await this.activeHolders(tx, "ORG_ADMIN", { type: g.resourceType, id: g.resourceId }))) {
           throw conflict("LAST_ORG_ADMIN", "단체의 마지막 관리자는 회수할 수 없습니다. 다른 관리자를 먼저 지정해 주세요.");
+        }
+      }
+      // 시스템 관리자도 마지막 한 명은 회수할 수 없다. 아무도 없으면 단체 확인도, 전체 감사 로그도, 관리자 없는 단체를 되살리는 일도 할 수 없다.
+      if (g.role === "SYSTEM_ADMIN" && g.resourceType === "SYSTEM") {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"gpyo/system-admins"}))`;
+        if (this.isLastAdmin(g, await this.activeHolders(tx, "SYSTEM_ADMIN", { type: "SYSTEM", id: null }))) {
+          throw conflict("LAST_SYSTEM_ADMIN", "마지막 시스템 관리자는 회수할 수 없습니다. 다른 시스템 관리자를 먼저 지정해 주세요.");
         }
       }
       // 선거의 마지막 관리자도 회수할 수 없다. 다만 그 선거를 연 단체에 관리자가 있으면 그 사람이 이어서 관리할 수 있으므로 회수된다.

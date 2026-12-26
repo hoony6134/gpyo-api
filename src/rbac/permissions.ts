@@ -61,5 +61,11 @@ export const ELECTION_MANAGE_PERMISSIONS: readonly Permission[] = [
 /** 선거 하나에 걸어 줄 수 있는 역할. 조직·명단·시스템을 다루는 역할은 선거 범위에 주지 않는다. */
 export const ELECTION_SCOPE_ROLES: readonly Role[] = ["ELECTION_ADMIN", "ELIGIBILITY_REVIEWER", "OBSERVER", "AUDITOR"];
 
+/**
+ * 시스템 범위에 걸어 줄 수 있는 역할. 시스템 범위의 부여는 모든 단체·선거·명단으로 상속되므로,
+ * 명단과 선거를 다루는 역할(단체 관리자 등)을 여기에 걸면 "시스템 관리자는 표와 명부를 보지 않는다"는 원칙이 깨진다.
+ */
+export const SYSTEM_SCOPE_ROLES: readonly Role[] = ["SYSTEM_ADMIN", "AUDITOR"];
+
 /** pg_advisory_xact_lock(키, 사용자 해시): 같은 사람의 단체 만들기(개인 공간 포함)와 한도 요청을 한 줄로 세운다 */
 export const ORG_LOCK_KEY = 7_496_002;
