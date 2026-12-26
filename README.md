@@ -29,7 +29,7 @@ OpenAPI 문서는 `GET /v1/docs-json` 입니다(웹 앱이 이 문서로 타입�
 | `DATABASE_URL` | 이 서비스 전용 PostgreSQL |
 | `PORT` | 기본 3001 |
 | `WEB_ORIGIN` | CORS 로 허용할 출처(gpyo-web). 쉼표로 여러 개 |
-| `AUTH_MODE` | `oidc`(기본) 또는 `dev`. `dev` 일 때만 `POST /v1/auth/dev-login` 이 열립니다. 운영에서는 `oidc` |
+| `AUTH_MODE` | `oidc`(기본) 또는 `dev`. `dev` 일 때만 `POST /v1/auth/dev-login` 이 열립니다(아무나 아무 학번으로 로그인). `NODE_ENV=production` 이나 `VERCEL_ENV=production` 에서는 `dev` 로 시작하지 않습니다 |
 | `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL` | 인포팀 계정의 발급자, 클라이언트 id, JWKS 주소 |
 | `OIDC_MAX_TOKEN_AGE_SEC` | ID 토큰이 발급된 뒤 이 시간(초) 안에 온 것만 받습니다. 기본 600. `exp`·`iat` 가 없는 토큰은 받지 않습니다 |
 | `OIDC_STUDENT_ID_CLAIM`, `OIDC_STUDENT_ID_VERIFIED_CLAIM`, `OIDC_NAME_CLAIM`, `OIDC_EMAIL_CLAIM` | ID 토큰의 클레임 이름. 기본 `student_id`, `is_student_id_verified`, `name`, `email` |

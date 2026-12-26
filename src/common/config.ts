@@ -55,6 +55,9 @@ function required(env: Env, name: string): string {
 
 const stripSlash = (s: string) => s.replace(/\/+$/, "");
 
+/** 운영 환경에서 dev 로그인을 켜려면 ALLOW_DEV_LOGIN_IN_PRODUCTION 에 이 문장을 그대로 적어야 한다 */
+export const DEV_LOGIN_OVERRIDE = "anyone-can-log-in-as-anyone";
+
 /**
  * 학생 메일 주소 형식. 주소 전체가 맞아야 한다: 로컬 부분은 영문 소문자·숫자와 . _ - 만(64자까지),
  * 도메인은 OIDC_EMAIL_DOMAINS 에 적은 것 중 하나와 글자 그대로 같아야 한다. 따옴표·공백·@ 가 든 주소는 맞지 않는다.
@@ -77,6 +80,14 @@ export function loadConfig(env: Env = process.env): AppConfig {
 
   const mode = (env.AUTH_MODE ?? "oidc").trim();
   if (mode !== "oidc" && mode !== "dev") throw new Error("AUTH_MODE: oidc 또는 dev 여야 합니다");
+  // dev 로그인은 아무나 아무 학번으로 들어올 수 있는 문이다. 운영 환경에서는 시작하지 않는다.
+  const production = env.NODE_ENV?.trim() === "production" || env.VERCEL_ENV?.trim() === "production";
+  if (mode === "dev" && production && env.ALLOW_DEV_LOGIN_IN_PRODUCTION?.trim() !== DEV_LOGIN_OVERRIDE) {
+    throw new Error(
+      "AUTH_MODE: 운영 환경(NODE_ENV=production 또는 VERCEL_ENV=production)에서는 dev 를 쓸 수 없습니다. " +
+        `시험용 배포라서 꼭 필요하면 ALLOW_DEV_LOGIN_IN_PRODUCTION=${DEV_LOGIN_OVERRIDE} 를 함께 설정하세요`,
+    );
+  }
   c.authMode = mode;
   const hasOidc = !!(env.OIDC_ISSUER || env.OIDC_AUDIENCE || env.OIDC_JWKS_URL);
   if (mode === "oidc" || hasOidc) {
@@ -92,6 +103,8 @@ export function loadConfig(env: Env = process.env): AppConfig {
       emailPattern: emailPatternOf(env),
     };
     if (!Number.isFinite(c.oidc.maxTokenAgeSec) || c.oidc.maxTokenAgeSec <= 0) throw new Error("OIDC_MAX_TOKEN_AGE_SEC: 양수여야 합니다");
+    // 서명 키를 받아 오는 길이 평문이면 중간에서 키를 바꿔 낼 수 있다
+    if (production && !/^https:\/\//i.test(c.oidc.jwksUrl)) throw new Error("OIDC_JWKS_URL: 운영 환경에서는 https 주소여야 합니다");
   } else {
     c.oidc = null;
   }
