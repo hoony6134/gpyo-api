@@ -263,8 +263,25 @@ describe("연장·개표 기준·종결", () => {
     ctx.clock.set(new Date());
   });
 
-  it("참여 현황: 선거 관리자만, 투표가 시작된 뒤부터, 발급 시각 없이 나가고 볼 때마다 감사에 남는다", async () => {
-    const d0 = await setupDraft(ctx, org, { members: [{ studentId: sid(1), name: "가" }, { studentId: sid(2), name: "나", category: "G" }, { studentId: sid(3), name: "다" }], trustees: 2, opensInMs: HOUR, durationMs: 10 * HOUR });
+  it("참여 현황: 기본은 마감 뒤에만. 투표 중에는 voterList.whileOpen 을 켠 선거에서만 본다", async () => {
+    const { d, E } = await open();
+    assert.equal((await ctx.call("GET", `${E}/participation`, { token: t })).body.code, "VOTER_LIST_NOT_YET");
+    assert.equal((await ctx.call("POST", `${E}/participation/export`, { token: t, body: {} })).body.code, "VOTER_LIST_NOT_YET");
+    assert.equal((await ctx.call("POST", `${E}/voter-list`, { token: t, body: { reason: "x" } })).body.code, "VOTER_LIST_NOT_YET");
+    assert.equal((await audits(d.electionId, "participation.view")).length, 0);
+    ctx.clock.set(new Date((await closesAt(d.electionId)).getTime() + 1000));
+    assert.equal((await ctx.call("GET", `${E}/participation`, { token: t })).status, 200);
+    ctx.clock.set(new Date());
+    // whileOpen 을 false 로 적은 것도 기본과 같다
+    const off = await open({ rules: { revote: false, voterList: { enabled: true, whileOpen: false } } });
+    assert.equal((await ctx.call("GET", `${off.E}/participation`, { token: t })).body.code, "VOTER_LIST_NOT_YET");
+  });
+
+  it("참여 현황(whileOpen): 선거 관리자만, 투표가 시작된 뒤부터, 발급 시각 없이 나가고 볼 때마다 감사에 남는다", async () => {
+    const d0 = await setupDraft(ctx, org, {
+      members: [{ studentId: sid(1), name: "가" }, { studentId: sid(2), name: "나", category: "G" }, { studentId: sid(3), name: "다" }], trustees: 2, opensInMs: HOUR, durationMs: 10 * HOUR,
+      rules: { revote: false, voterList: { whileOpen: true } },
+    });
     const election = await freeze(ctx, org, d0);
     const E = `/elections/${d0.electionId}`;
     // 투표가 시작되기 전에는 볼 것이 없다

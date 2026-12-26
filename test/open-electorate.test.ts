@@ -200,11 +200,15 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
   });
 
   it("무효 표시: 마감 뒤에만, 사유와 함께, 되돌릴 수 있고 개표 기준은 유효 참여 수로 견준다", async () => {
-    const m = await open({ turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0, rules: { revote: false, abstain: true, quorum: { enabled: true, turnoutPct: 10 } } });
+    // 투표 중 열람은 기본으로 닫혀 있다 (켜지 않은 선거)
+    const closedWhileOpen = await open();
+    assert.equal((await ctx.call("GET", `${closedWhileOpen.E}/participants`, { token: t })).body.code, "VOTER_LIST_NOT_YET");
+
+    const m = await open({ turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0, rules: { revote: false, abstain: true, quorum: { enabled: true, turnoutPct: 10 }, voterList: { whileOpen: true } } });
     for (const n of [31, 32, 33, 34]) await vote(m, n, [0, 0]);
     for (const n of [35, 36]) await vote(m, n, [1, 1]);
 
-    // 투표 중: 보기만 된다
+    // 투표 중(whileOpen 을 켠 선거): 보기만 된다
     const outsider = await ctx.login(sid(31));
     assert.equal((await ctx.call("GET", `${m.E}/participants`, { token: outsider.token })).status, 403);
     const live = await ctx.call("GET", `${m.E}/participants`, { token: t });
@@ -405,10 +409,10 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
     });
     const E = `/elections/${el.body.id}`;
     assert.equal((await ctx.call("POST", `${E}/freeze`, { token: t })).status, 200);
-    assert.equal((await ctx.call("GET", `${E}/participants`, { token: t })).body.code, "NOT_OPEN_ELECTORATE");
     assert.equal((await ctx.call("GET", `${E}/participants/summary`, { token: t })).status, 404);
     const entry = await ctx.prisma.electorateEntry.findFirstOrThrow({ where: { electionId: el.body.id } });
     await ctx.clock.set(new Date(ctx.clock.now().getTime() + 20 * HOUR));
+    assert.equal((await ctx.call("GET", `${E}/participants`, { token: t })).body.code, "NOT_OPEN_ELECTORATE");
     assert.equal((await ctx.call("POST", `${E}/participants/mark`, { token: t, body: { entryIds: [entry.id], invalid: true, reason: "x" } })).body.code, "NOT_OPEN_ELECTORATE");
     assert.equal((await ctx.call("GET", `${E}/admin`, { token: t })).body.electorateMode, "ROSTER");
   });
