@@ -386,7 +386,9 @@ model Extension {
 
 /// 선거별 명부 스냅숏 = 선거인 명부. 투표권 발급 기록이 곧 투표자 명단이다.
 model ElectorateEntry {
-  id         String       @id @default(cuid())
+  /// cuid 가 아니라 무작위 UUID(v4)를 쓴다: cuid 에는 만든 시각(ms)과 순번이 들어 있고, 명부 없는 선거의 행은 투표권을 줄 때 생기므로
+  /// 참여자 목록에 나가는 id 만으로 발급 시각과 순서(= 공개 게시판의 표 순서)를 알 수 있었다. 값은 클라이언트에서 만들어 DB 변경은 없다.
+  id         String       @id @default(uuid())
   electionId String
   election   Election     @relation(fields: [electionId], references: [id])
   studentId  String

@@ -216,6 +216,8 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
     assert.deepEqual(live.body.counts, { total: 40, participants: 6, invalid: 0, valid: 6 });
     assert.deepEqual({ canMark: live.body.canMark, why: live.body.markBlockedBy, basis: live.body.basis }, { canMark: false, why: "ELECTION_NOT_CLOSED", basis: "TOKEN_ISSUED" });
     assert.deepEqual(Object.keys(live.body.rows[0]).sort(), ["id", "invalid", "invalidAt", "invalidReason", "name", "studentId"]);
+    // 행의 id 는 무작위 UUID 다: 만든 시각이나 순번이 들어 있지 않아 발급 순서를 알려 주지 않는다
+    for (const row of live.body.rows) assert.match(row.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     const [a, b, c] = await ids(m, 31, 32, 35);
     assert.equal((await mark(m, [a], true, "휴학생")).body.code, "ELECTION_NOT_CLOSED");
     const viewed = await audits(m.id, "participants.view");
