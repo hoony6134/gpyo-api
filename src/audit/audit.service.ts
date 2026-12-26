@@ -14,6 +14,16 @@ export type AuditEvent = {
   detail?: Prisma.InputJsonObject;
 };
 
+export type AuditVerification = {
+  ok: boolean;
+  count: number;
+  headHash: string;
+  brokenAtSeq: string | null;
+  /** 고정점을 주었을 때만: 그 지점의 해시가 지금도 같은가 */
+  anchor: "MATCH" | "MISMATCH" | "SHORTER" | null;
+  dbRoleCanRewrite: boolean;
+};
+
 /** 체인의 시작값 */
 export const AUDIT_GENESIS = sha256Hex("gpyo/audit");
 const LOCK_KEY = 7_496_001; // pg_advisory_xact_lock 키: 덧붙이기를 한 줄로 세운다
@@ -66,11 +76,24 @@ export class AuditService {
     });
   }
 
-  /** 체인 전체를 처음부터 다시 계산해 확인한다. */
-  async verify(): Promise<{ ok: boolean; count: number; headHash: string; brokenAtSeq: string | null }> {
+  /**
+   * 체인 전체를 처음부터 다시 계산해 확인한다.
+   *
+   * 체인만으로는 "지금 표가 자기 자신과 맞는가"만 알 수 있다: DB 를 고칠 수 있는 사람은 해시를 전부 다시 계산해 넣을 수 있다.
+   * 그래서 전에 DB 밖에 적어 둔 고정점(그때의 count 와 headHash)을 주면, 그 지점의 해시가 지금도 같은지 함께 본다.
+   *   MATCH: 그대로다 / MISMATCH: 그 앞의 어딘가가 다시 쓰였다 / SHORTER: 그때보다 행이 적다(꼬리가 잘렸다)
+   * dbRoleCanRewrite 는 이 서비스의 DB 역할이 로그를 고치거나 비울 수 있는지(소유자이거나 UPDATE·DELETE·TRUNCATE·TRIGGER 권한이 있는지)이다.
+   */
+  async verify(anchor?: { count: number; hash: string }): Promise<AuditVerification> {
+    const dbRoleCanRewrite = await this.dbRoleCanRewrite();
     let prev = AUDIT_GENESIS;
     let count = 0;
     let cursor: bigint | undefined;
+    let anchorResult: AuditVerification["anchor"] = null;
+    const check = () => {
+      if (anchor && count === anchor.count) anchorResult = prev === anchor.hash ? "MATCH" : "MISMATCH";
+    };
+    check();
     for (;;) {
       const rows = await this.prisma.auditLog.findMany({
         orderBy: { seq: "asc" },
@@ -79,12 +102,23 @@ export class AuditService {
       });
       if (rows.length === 0) break;
       for (const r of rows) {
-        if (r.prevHash !== prev || auditHash(r) !== r.hash) return { ok: false, count, headHash: prev, brokenAtSeq: r.seq.toString() };
+        if (r.prevHash !== prev || auditHash(r) !== r.hash) {
+          return { ok: false, count, headHash: prev, brokenAtSeq: r.seq.toString(), anchor: anchor ? (anchorResult ?? "MISMATCH") : null, dbRoleCanRewrite };
+        }
         prev = r.hash;
         count++;
+        check();
       }
       cursor = rows[rows.length - 1].seq;
     }
-    return { ok: true, count, headHash: prev, brokenAtSeq: null };
+    return { ok: true, count, headHash: prev, brokenAtSeq: null, anchor: anchor ? (anchorResult ?? "SHORTER") : null, dbRoleCanRewrite };
+  }
+
+  private async dbRoleCanRewrite(): Promise<boolean> {
+    const rows = await this.prisma.$queryRaw<{ owner: boolean; priv: boolean }[]>`
+      SELECT pg_has_role(current_user, c.relowner, 'USAGE') AS "owner",
+             has_table_privilege(current_user, c.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER') AS "priv"
+      FROM pg_class c WHERE c.oid = '"AuditLog"'::regclass`;
+    return rows.length === 0 || rows[0].owner || rows[0].priv;
   }
 }

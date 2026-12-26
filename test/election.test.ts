@@ -393,6 +393,8 @@ describe("선거: 초안 → 확정 → 투표권 발급 → 개표 → 공표",
     const target = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: "election.freeze" } });
     await assert.rejects(ctx.prisma.$executeRaw`UPDATE "AuditLog" SET "action" = 'x' WHERE "seq" = ${target.seq}`, /append-only/);
     await assert.rejects(ctx.prisma.$executeRaw`DELETE FROM "AuditLog" WHERE "seq" = ${target.seq}`, /append-only/);
+    await assert.rejects(ctx.prisma.$executeRawUnsafe(`TRUNCATE "AuditLog"`), /append-only/);
+    await assert.rejects(ctx.prisma.$executeRawUnsafe(`TRUNCATE "AuditLog", "User" RESTART IDENTITY CASCADE`), /append-only/);
 
     // DB 관리자가 보호 장치를 끄고 한 줄을 고쳤다고 하자
     await ctx.prisma.$executeRawUnsafe(`ALTER TABLE "AuditLog" DISABLE TRIGGER "AuditLog_append_only"`);

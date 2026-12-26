@@ -10,11 +10,11 @@
   },
   "scripts": {
     "build": "prisma generate && tsc -p tsconfig.build.json",
-    "vercel-build": "prisma migrate deploy && npm run build",
+    "vercel-build": "npm run db:migrate && npm run build",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "db:migrate": "prisma migrate deploy",
+    "db:migrate": "DATABASE_URL=\"${MIGRATE_DATABASE_URL:-$DATABASE_URL}\" prisma migrate deploy",
     "box-key": "node scripts/box-key.mjs",
     "db:test:start": "bash scripts/test-db.sh start",
     "db:test:stop": "bash scripts/test-db.sh stop",

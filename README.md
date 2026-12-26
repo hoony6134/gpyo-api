@@ -26,7 +26,8 @@ OpenAPI 문서는 `GET /v1/docs-json` 입니다(웹 앱이 이 문서로 타입�
 
 | 이름 | 설명 |
 |---|---|
-| `DATABASE_URL` | 이 서비스 전용 PostgreSQL |
+| `DATABASE_URL` | 이 서비스 전용 PostgreSQL. 운영에서는 표의 소유자가 아닌 실행용 역할로 접속합니다(아래 "DB 역할 나누기") |
+| `MIGRATE_DATABASE_URL` | 마이그레이션(`npm run db:migrate`, `vercel-build`)만 쓰는 접속 주소: 표의 소유자 역할. 없으면 `DATABASE_URL` 을 씁니다 |
 | `PORT` | 기본 3001 |
 | `WEB_ORIGIN` | CORS 로 허용할 출처(gpyo-web). 쉼표로 여러 개 |
 | `AUTH_MODE` | `oidc`(기본) 또는 `dev`. `dev` 일 때만 `POST /v1/auth/dev-login` 이 열립니다(아무나 아무 학번으로 로그인). `NODE_ENV=production` 이나 `VERCEL_ENV=production` 에서는 `dev` 로 시작하지 않습니다 |
@@ -46,6 +47,22 @@ OpenAPI 문서는 `GET /v1/docs-json` 입니다(웹 앱이 이 문서로 타입�
 
 인포팀 계정의 실제 발급자·클레임 이름은 클라이언트 등록 때 확인해 채워야 합니다. 지금까지는 로컬에서 만든 JWKS 로만 시험했습니다.
 
+### DB 역할 나누기
+
+감사 로그의 수정·삭제·비우기(TRUNCATE)는 DB 트리거가 막지만, 표의 소유자는 트리거를 끄거나 지울 수 있습니다. 서비스가 소유자 역할로 접속하면 트리거는 실수를 막는 장치일 뿐입니다. 그래서 운영에서는 역할을 둘로 나눕니다.
+
+- 소유자 역할: 마이그레이션만 돌립니다(`MIGRATE_DATABASE_URL`).
+- 실행용 역할: 서비스가 접속합니다(`DATABASE_URL`). 마이그레이션이 만드는 권한 묶음 `gpyo_runtime`(모든 표의 읽기·쓰기, 감사 로그는 읽기·덧붙이기만, TRUNCATE·TRIGGER·DDL 없음)을 물려받습니다.
+
+```sql
+-- 한 번만, DB 관리자 권한으로
+CREATE ROLE gpyo_app LOGIN PASSWORD '…' IN ROLE gpyo_runtime;
+```
+
+`GET /v1/audit/verify` 의 `dbRoleCanRewrite` 가 `false` 이면 나뉜 것입니다. 역할을 만들 권한이 없는 DB 에서는 마이그레이션이 이 부분을 건너뛰므로, DB 관리자가 `gpyo_runtime` 을 만들고 `prisma/migrations/20261226002000_audit_log_guard/migration.sql` 의 GRANT 를 직접 실행해야 합니다.
+
+역할을 나누어도 **소유자 역할을 가진 사람(DB 운영자)은 로그를 다시 쓸 수 있습니다.** 해시 체인은 키가 없는 SHA-256 이라 전부 다시 계산해 넣으면 `ok` 가 나옵니다. 이것은 DB 밖에 적어 둔 고정점으로만 알 수 있습니다: `GET /v1/audit/verify` 의 `count` 와 `headHash` 를 선거 확정·종료·개표 때마다(그리고 주기적으로) 서비스 밖에 남겨 두고, 나중에 `?anchorCount=…&anchorHash=…` 로 보내 `anchor` 가 `MATCH` 인지 봅니다. 고정점 뒤에 붙은 행은 이 확인으로 보호되지 않습니다.
+
 ## 시험
 
 실제 PostgreSQL 에 HTTP 로 요청하는 e2e 시험입니다. 투표함만 프로세스 안의 가짜로 바꿉니다.
@@ -62,7 +79,7 @@ npm run typecheck && npm run lint
 ## 구조
 
 ```
-prisma/           스키마와 마이그레이션 (감사 로그 수정·삭제를 막는 트리거 포함)
+prisma/           스키마와 마이그레이션 (감사 로그 수정·삭제·비우기를 막는 트리거, 실행용 권한 묶음 포함)
 src/auth          OIDC ID 토큰 검증, 세션 JWT, 문지기(AccessGuard: 세션 → 공개 범위 → 권한)
 src/rbac          역할·권한, 조직·권한 부여·감사 로그 조회
 src/rosters       명단 파일 읽기(csv UTF-8/CP949, xls, xlsx)·검증·버전
@@ -76,7 +93,7 @@ api/index.ts      Vercel 함수 진입점
 
 - **투표권 발급은 한 사람에게 한 번.** `tokenIssuedAt IS NULL` 조건의 UPDATE 한 번으로 확인과 기록을 함께 합니다. 응답을 받지 못한 경우의 재발급 절차는 아직 없습니다.
 - **발급 키.** 선거를 확정할 때 RSA-2048 키를 만들고, 비밀 지수는 `ISSUER_KEK` 로 암호화해 `IssuerKey` 표에 둡니다(AAD = 선거 id).
-- **감사 로그.** 관리 행위와 거부된 시도를 모두 적습니다. 각 행은 앞 행의 해시를 포함하고(`GET /v1/audit/verify` 로 전체를 다시 계산), 학번·이름 대신 내부 id 만 적습니다. 투표권 발급은 "이 선거에서 한 건"만 적습니다.
+- **감사 로그.** 관리 행위와 거부된 시도를 모두 적습니다. 각 행은 앞 행의 해시를 포함하고(`GET /v1/audit/verify` 로 전체를 다시 계산하고, 밖에 적어 둔 고정점과 견줄 수 있습니다), 학번·이름 대신 내부 id 만 적습니다. 투표권 발급은 "이 선거에서 한 건"만 적습니다.
 - **상태.** DB 에는 `DRAFT / FROZEN / TALLIED / PUBLISHED` 만 저장하고 `OPEN / CLOSED` 는 시각으로 정합니다.
 
 ## API.md 에 더하거나 다르게 한 것

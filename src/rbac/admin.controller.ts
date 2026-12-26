@@ -110,6 +110,13 @@ export class AuditVerifyResponse {
   @ApiProperty() count!: number;
   @ApiProperty() headHash!: string;
   @ApiProperty({ type: String, nullable: true }) brokenAtSeq!: string | null;
+  @ApiProperty({
+    type: String, enum: ["MATCH", "MISMATCH", "SHORTER"], nullable: true,
+    description: "anchorCount·anchorHash 를 보냈을 때만. 전에 적어 둔 지점의 해시가 지금도 같으면 MATCH, 다르면 MISMATCH(그 앞이 다시 쓰였다), 행이 그때보다 적으면 SHORTER",
+  })
+  anchor!: "MATCH" | "MISMATCH" | "SHORTER" | null;
+  @ApiProperty({ description: "이 서비스의 DB 역할이 감사 로그를 고치거나 비울 수 있는가. true 이면 DB 의 트리거는 보호가 되지 못한다" })
+  dbRoleCanRewrite!: boolean;
 }
 
 @ApiTags("관리")
@@ -488,11 +495,18 @@ export class AdminController {
     };
   }
 
-  /** 체인 전체를 다시 계산한다. */
+  /**
+   * 체인 전체를 다시 계산한다. 응답의 count 와 headHash 를 DB 밖에 적어 두었다가(고정점) 나중에 anchorCount·anchorHash 로 보내면,
+   * 그 지점까지가 그때와 같은지도 알려 준다. 체인만으로는 DB 를 고칠 수 있는 사람이 전부 다시 계산해 넣은 것을 알 수 없다.
+   */
   @Get("audit/verify")
   @RequirePerm("audit.view", "SYSTEM")
   @ApiOkResponse({ type: AuditVerifyResponse })
-  verifyAudit(): Promise<AuditVerifyResponse> {
-    return this.audit.verify();
+  verifyAudit(@Query("anchorCount") anchorCount?: string, @Query("anchorHash") anchorHash?: string): Promise<AuditVerifyResponse> {
+    if (anchorCount === undefined && anchorHash === undefined) return this.audit.verify();
+    if (!/^\d{1,15}$/.test(anchorCount ?? "") || !/^[0-9a-f]{64}$/.test(anchorHash ?? "")) {
+      throw badRequest("anchorCount(숫자)와 anchorHash(16진 64자)를 함께 보내야 합니다.");
+    }
+    return this.audit.verify({ count: Number(anchorCount), hash: anchorHash! });
   }
 }

@@ -191,7 +191,12 @@ export async function startApp(opts: { env?: Record<string, string>; reset?: boo
 export async function resetDb(prisma: PrismaService): Promise<void> {
   const tables = await prisma.$queryRaw<{ tablename: string }[]>`
     SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> '_prisma_migrations'`;
-  await prisma.$executeRawUnsafe(`TRUNCATE ${tables.map((t) => `"${t.tablename}"`).join(", ")} RESTART IDENTITY CASCADE`);
+  // 감사 로그는 TRUNCATE 도 트리거로 막혀 있다. 시험 DB 를 비울 때만 표 소유자로서 잠시 끈다(한 트랜잭션).
+  await prisma.$transaction([
+    prisma.$executeRawUnsafe(`ALTER TABLE "AuditLog" DISABLE TRIGGER "AuditLog_no_truncate"`),
+    prisma.$executeRawUnsafe(`TRUNCATE ${tables.map((t) => `"${t.tablename}"`).join(", ")} RESTART IDENTITY CASCADE`),
+    prisma.$executeRawUnsafe(`ALTER TABLE "AuditLog" ENABLE TRIGGER "AuditLog_no_truncate"`),
+  ]);
 }
 
 /** 가짜 학번: 2025 5 NNN */
