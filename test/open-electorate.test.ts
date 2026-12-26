@@ -202,7 +202,7 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
   it("무효 표시: 마감 뒤에만, 사유와 함께, 되돌릴 수 있고 개표 기준은 유효 참여 수로 견준다", async () => {
     // 투표 중 열람은 기본으로 닫혀 있다 (켜지 않은 선거)
     const closedWhileOpen = await open();
-    assert.equal((await ctx.call("GET", `${closedWhileOpen.E}/participants`, { token: t })).body.code, "VOTER_LIST_NOT_YET");
+    assert.equal((await ctx.call("GET", `${closedWhileOpen.E}/participants`, { token: t })).body.code, "VOTER_LIST_AFTER_CLOSE");
 
     const m = await open({ turnoutVisibility: "PUBLIC", turnoutRefreshMin: 0, rules: { revote: false, abstain: true, quorum: { enabled: true, turnoutPct: 10 }, voterList: { whileOpen: true } } });
     for (const n of [31, 32, 33, 34]) await vote(m, n, [0, 0]);

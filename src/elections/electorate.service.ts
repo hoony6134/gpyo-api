@@ -410,7 +410,7 @@ export function participationBlock(e: Election, now: Date): ApiError | null {
   if (e.electorateMode !== "OPEN" && (e.rules as Rules).voterList?.enabled === false) return conflict("VOTER_LIST_DISABLED", "투표자 명단 추출을 꺼 둔 선거입니다.");
   const whileOpen = (e.rules as Rules).voterList?.whileOpen === true;
   if (status === "FROZEN") return conflict("VOTER_LIST_NOT_YET", whileOpen ? "투표가 시작된 뒤부터 볼 수 있습니다." : "투표가 끝난 뒤부터 볼 수 있습니다.");
-  if (status === "OPEN" && !whileOpen) return conflict("VOTER_LIST_NOT_YET", "투표가 끝난 뒤부터 볼 수 있습니다. 투표 중에도 보려면 확정 전에 '투표 중 명단 조회'를 켜야 합니다.");
+  if (status === "OPEN" && !whileOpen) return conflict("VOTER_LIST_AFTER_CLOSE", "투표가 끝난 뒤부터 볼 수 있습니다. 투표 중에도 보려면 확정 전에 '투표 중 명단 조회'를 켜야 합니다.");
   if (status === "CANCELLED") return conflict("ELECTION_CANCELLED", "취소된 선거입니다.");
   return null;
 }

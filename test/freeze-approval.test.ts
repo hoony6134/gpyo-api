@@ -22,7 +22,7 @@ describe("선거 확정의 다자 승인", () => {
     ctx.call("POST", `/elections/${d.electionId}/trustees/me/key`, { token: d.trustees[i].token, body: trusteeKeygen(d.electionId, i).pub });
   /** 위원의 키까지 모두 낸 초안. 확정에 다른 관리자 한 명의 승인이 필요하다. */
   const ready = async (o: Parameters<typeof setupDraft>[2] = {}) => {
-    const d = await setupDraft(ctx, org, { count: 4, trustees: 1, approvalRules: { FREEZE: 2, countProposer: true }, ...o });
+    const d = await setupDraft(ctx, org, { count: 4, trustees: 2, approvalRules: { FREEZE: 2, countProposer: true }, ...o });
     if (!o.threshold) for (const i of d.trustees.keys()) assert.equal((await submitKey(d, i)).status, 200);
     return { d, E: `/elections/${d.electionId}` };
   };
@@ -65,7 +65,7 @@ describe("선거 확정의 다자 승인", () => {
   });
 
   it("확정할 수 없는 초안은 요청할 수 없고, 실행할 때 투표함이 실패하면 요청이 그대로 남는다", async () => {
-    const noKeys = await setupDraft(ctx, org, { count: 4, trustees: 1, approvalRules: { FREEZE: 2 } });
+    const noKeys = await setupDraft(ctx, org, { count: 4, trustees: 2, approvalRules: { FREEZE: 2 } });
     assert.equal((await ctx.call("POST", `/elections/${noKeys.electionId}/freeze`, { token: t })).body.code, "TRUSTEE_KEYS_MISSING");
     assert.equal(await ctx.prisma.pendingAction.count({ where: { electionId: noKeys.electionId } }), 0);
 

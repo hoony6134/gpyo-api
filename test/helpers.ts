@@ -157,6 +157,9 @@ export async function startApp(opts: { env?: Record<string, string>; reset?: boo
   const app = mod.createNestApplication({ logger: ["error"] });
   configureApp(app);
   await app.listen(0, "127.0.0.1");
+  // 시험은 같은 프로세스에서 복호화를 몇 초씩 동기로 돌린다. 그동안 쉬던 연결의 유지 시간이 지나면
+  // 다음 요청이 닫히는 연결에 실려 ECONNRESET 이 난다. 시험 서버에서는 유지 시간을 두지 않는다.
+  (app.getHttpServer() as import("node:http").Server).keepAliveTimeout = 0;
   const url = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/v1`;
   const prisma = app.get(PrismaService);
   if (opts.reset !== false) await resetDb(prisma);

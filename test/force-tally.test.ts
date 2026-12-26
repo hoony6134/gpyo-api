@@ -23,7 +23,7 @@ describe("개표 기준 미달 강제 개표", () => {
 
   /** 투표 중인 선거(선거인 4명, 10시간) */
   const open = async (o: Parameters<typeof setupDraft>[2] = {}) => {
-    const d = await setupDraft(ctx, org, { count: 4, trustees: o.ballotType === "OPEN" ? 0 : 1, opensInMs: -HOUR, durationMs: 10 * HOUR, rules: { revote: false, quorum: QUORUM }, ...o });
+    const d = await setupDraft(ctx, org, { count: 4, trustees: o.ballotType === "OPEN" ? 0 : 2, opensInMs: -HOUR, durationMs: 10 * HOUR, rules: { revote: false, quorum: QUORUM }, ...o });
     const E = `/elections/${d.electionId}`;
     const election = o.ballotType === "OPEN" ? null : await freeze(ctx, org, d);
     if (!election) assert.equal((await ctx.call("POST", `${E}/freeze`, { token: t })).status, 200);

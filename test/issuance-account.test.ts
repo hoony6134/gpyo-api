@@ -28,6 +28,9 @@ describe("투표권 발급: 한 계정은 한 선거에서 한 번만", () => {
     const first = await loginAs(sid(1));
     assert.equal((await obtainToken(ctx, election, first.token)).res.status, 200);
 
+    // 학번이 바뀐 로그인은 먼저 로그인에서 막힌다. 시스템 관리자가 묶음을 풀어 준 뒤에도 두 번째 투표권은 나가지 않는다.
+    await assert.rejects(loginAs(sid(2)), (e: { code?: string }) => e.code === "STUDENT_ID_CHANGED");
+    await ctx.app.get(AuthService).resetStudentId(org.admin.id, first.user.id);
     const second = await loginAs(sid(2));
     assert.equal(second.user.id, first.user.id, "같은 sub 는 같은 계정이다");
     const r = await obtainToken(ctx, election, second.token);
@@ -42,6 +45,10 @@ describe("투표권 발급: 한 계정은 한 선거에서 한 번만", () => {
     const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { action: "token.issue.denied", resourceId: d.electionId }, orderBy: { seq: "desc" } });
     assert.equal(log.actorId, first.user.id);
     assert.deepEqual(log.detail, { reason: "ACCOUNT_ALREADY_ISSUED" });
+
+    // 다음 시험을 위해 계정을 원래 학번으로 되돌린다
+    await ctx.app.get(AuthService).resetStudentId(org.admin.id, first.user.id);
+    await loginAs(sid(1));
   });
 
   it("진짜 선거인은 자기 투표권을 그대로 받는다", async () => {
