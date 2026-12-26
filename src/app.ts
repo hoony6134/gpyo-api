@@ -34,7 +34,7 @@ export function configureApp(app: INestApplication): void {
 
   const doc = SwaggerModule.createDocument(
     app,
-    new DocumentBuilder().setTitle("gpyo-api").setDescription("지표 — 인증·명부·선거·권한·투표권 발급").setVersion("0.1.0").addBearerAuth().build(),
+    new DocumentBuilder().setTitle("gpyo-api").setDescription("전자투표시스템 — 인증·명부·선거·권한·투표권 발급").setVersion("0.1.0").addBearerAuth().build(),
   );
   // 웹 앱이 이 문서로 타입을 만든다: GET /v1/docs-json
   SwaggerModule.setup("v1/docs", app, doc, { jsonDocumentUrl: "v1/docs-json", ui: false });

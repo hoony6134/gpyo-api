@@ -1,7 +1,7 @@
 {
   "name": "gpyo-api",
   "version": "0.1.0",
-  "description": "지표 — 인증·명부·선거·권한·투표권 발급 서비스",
+  "description": "전자투표시스템 — 인증·명부·선거·권한·투표권 발급 서비스",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
