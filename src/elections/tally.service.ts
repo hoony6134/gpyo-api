@@ -12,7 +12,7 @@ import { PrismaService, type Tx } from "../common/prisma.service.js";
 import { RbacService } from "../rbac/rbac.service.js";
 import { type CheckResult, type CheckState, resumeBoardCheck } from "./board-check.js";
 import type { OpenBallotList, ReleaseResponse, ResultResponse, TallyResponse } from "./dto.js";
-import { electionJsonOf, ElectionsService, extensionDto } from "./elections.service.js";
+import { electionJsonOf, ElectionsService, extensionDto, forcedTallyOf } from "./elections.service.js";
 import { LifecycleService } from "./lifecycle.service.js";
 import { materialsOf } from "./materials.js";
 import { turnoutCountsById } from "./open-electorate.js";
@@ -75,6 +75,7 @@ export class TallyService {
   /**
    * 개표 기준 확인. 투표가 끝났고 투표율이 기준을 넘었으면 투표함에 복호화 제출을 받아도 된다고 알린다.
    * 기준에 못 미치면 422 QUORUM_NOT_MET: 투표함은 계속 닫혀 있고 표는 열리지 않는다 (DESIGN 8.3).
+   * 강제 개표(LifecycleService 의 FORCE_TALLY)로 정한 선거는 그때 이미 풀렸으므로 released: true 다.
    * 사람의 재량이 아니라 규칙대로의 판정이라 다자 승인을 거치지 않는다. 개표 권한(tally.run)이 있는 사람이나 이 선거의 개표 위원이 부른다.
    * 여러 번 불러도 된다. 개표 기준이 없는 선거와 기명투표는 풀 것이 없어 그대로 released: true 를 돌려준다.
    */
@@ -95,7 +96,7 @@ export class TallyService {
       if (status !== "CLOSED") throw conflict("ELECTION_NOT_CLOSED", "투표가 끝난 뒤에만 개표할 수 있습니다.");
       const t = await this.turnoutOf(tx, id);
       const q = quorumOf(e.rules as Rules, t.electorate, t.valid);
-      if (q.quorumMet === false) throw LifecycleService.quorumShortfall();
+      if (q.quorumMet === false && !e.tallyForcedAt) throw LifecycleService.quorumShortfall();
       if (e.ballotType !== "SECRET" || q.quorumMet === null || e.tallyReleasedAt) return { id, status, released: true };
       await tx.election.update({ where: { id }, data: { tallyReleasedAt: now } });
       await this.box.releaseDecryptions(id);
@@ -115,7 +116,7 @@ export class TallyService {
       const rules = e.rules as Rules;
       const { electorate, issued, valid } = await this.turnoutOf(tx, id);
       const quorum = quorumOf(rules, electorate, valid);
-      if (quorum.quorumMet === false) throw LifecycleService.quorumShortfall();
+      if (quorum.quorumMet === false && !e.tallyForcedAt) throw LifecycleService.quorumShortfall();
       const specs = await this.specs(tx, id, rules);
       const [rows, excludedRows] = await Promise.all([
         tx.openBallot.findMany({ where: { electionId: id }, orderBy: { userId: "asc" } }),
@@ -170,7 +171,7 @@ export class TallyService {
     if (before.ballotType === "OPEN") return this.tallyOpen(user, id);
     // 개표 기준에 못 미친 선거는 게시판을 읽기도 전에 거절한다. 트랜잭션 안에서 한 번 더 확인한다.
     const early = await this.turnoutOf(this.prisma, id);
-    if (quorumOf(before.rules as Rules, early.electorate, early.valid).quorumMet === false) throw LifecycleService.quorumShortfall();
+    if (quorumOf(before.rules as Rules, early.electorate, early.valid).quorumMet === false && !before.tallyForcedAt) throw LifecycleService.quorumShortfall();
     const expected = electionJsonOf(before)!;
 
     const fail = async (status: number, code: string, message: string, detail?: string): Promise<never> => {
@@ -242,7 +243,7 @@ export class TallyService {
       ]);
       const rules = e.rules as Rules;
       const quorum = quorumOf(rules, electorate, valid);
-      if (quorum.quorumMet === false) throw LifecycleService.quorumShortfall();
+      if (quorum.quorumMet === false && !e.tallyForcedAt) throw LifecycleService.quorumShortfall();
       const specs = await this.specs(tx, id, rules);
       const reissueCount = reissued._sum.reissueCount ?? 0;
       // 발급한 투표권보다 표가 많을 수는 없다. 많다면 발급 키가 새었다는 뜻이므로 결과로 저장하지 않는다.
@@ -337,7 +338,7 @@ export class TallyService {
       status: e.status, visibility: e.visibility, ballotType: e.ballotType,
       counts: r.counts as number[][], outcome: r.outcome, electorate: r.electorateCount, issued: r.issuedCount,
       ballots: r.ballotCount, boardHeadHash: r.boardHeadHash, publishedAt: r.publishedAt,
-      extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason,
+      extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason, forcedTally: forcedTallyOf(e),
     };
   }
 
@@ -351,7 +352,7 @@ export class TallyService {
   async result(id: string): Promise<ResultResponse> {
     const e = await this.prisma.election.findUnique({ where: { id }, include: { extensions: { orderBy: { round: "asc" } } } });
     if (!e) throw notFound("공표된 결과가 없습니다.");
-    const tail = { extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason };
+    const tail = { extensions: e.extensions.map(extensionDto), endedAt: e.endedAt, endedReason: e.endedReason, forcedTally: forcedTallyOf(e) };
     const none = { counts: null, boardHeadHash: null, ballots: null, publishedAt: null };
     if (e.status === "CLOSED_UNOPENED") {
       const t = await this.turnoutOf(this.prisma, id);

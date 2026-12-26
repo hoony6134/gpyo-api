@@ -156,7 +156,7 @@ describe("이의신청과 수동 승인", () => {
     assert.equal((await ctx.call("GET", `/elections/${d.electionId}/admin`, { token: reviewer(org) })).body.electorate, 41);
     const turnout = await ctx.call("GET", `/elections/${d.electionId}/turnout`);
     assert.deepEqual({ electorate: turnout.body.electorate, voted: turnout.body.voted }, { electorate: 41, voted: 0 });
-    assert.deepEqual((await ctx.call("GET", `${base}/summary`)).body, { approved: 1, rejected: 0, pending: 0, approvedByKind: { OTHER: 1 }, electorate: 41 });
+    assert.deepEqual((await ctx.call("GET", `${base}/summary`)).body, { approved: 1, rejected: 0, closed: 0, pending: 0, approvedByKind: { OTHER: 1 }, electorate: 41 });
 
     // 투표권 발급
     const issued = await obtainToken(ctx, election, applicant.token);
@@ -228,7 +228,7 @@ describe("이의신청과 수동 승인", () => {
     const fourth = await ctx.call("POST", base, { token: applicant.token, body: { reason: "네 번째" } });
     assert.equal(fourth.status, 409);
     assert.equal(fourth.body.code, "REQUEST_LIMIT");
-    assert.deepEqual((await ctx.call("GET", `${base}/summary`)).body, { approved: 0, rejected: 3, pending: 0, approvedByKind: {}, electorate: 5 });
+    assert.deepEqual((await ctx.call("GET", `${base}/summary`)).body, { approved: 0, rejected: 3, closed: 0, pending: 0, approvedByKind: {}, electorate: 5 });
 
     // 심사함: 대기 중인 것이 먼저, 처리한 것은 최근 순
     const inbox = await ctx.call("GET", base, { token: reviewer(org) });

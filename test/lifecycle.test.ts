@@ -340,6 +340,22 @@ describe("연장·개표 기준·종결", () => {
     assert.equal((await ctx.call("GET", `${E}/participation`, { token: t })).status, 200);
     ctx.clock.set(new Date());
 
+    // 투표가 끝난 뒤에만 보기로 한 선거: 열람, 내보내기, 열람 요청이 모두 막히고, 끝나면 열린다. 연장하면 다시 막힌다.
+    const later = await open({ rules: { revote: false, quorum: QUORUM, extension: { enabled: true }, voterList: { enabled: true, whileOpen: false } } });
+    const list = () => ctx.call("GET", `${later.E}/participation`, { token: t });
+    assert.equal((await list()).status, 409);
+    assert.equal((await list()).body.code, "VOTER_LIST_AFTER_CLOSE");
+    assert.equal((await ctx.call("POST", `${later.E}/participation/export`, { token: t, body: {} })).body.code, "VOTER_LIST_AFTER_CLOSE");
+    assert.equal((await ctx.call("POST", `${later.E}/voter-list`, { token: t, body: { reason: "x" } })).body.code, "VOTER_LIST_AFTER_CLOSE");
+    const end = (await closesAt(later.d.electionId)).getTime();
+    ctx.clock.set(new Date(end + 1000));
+    assert.equal((await list()).status, 200);
+    assert.equal((await ctx.call("POST", `${later.E}/participation/export`, { token: t, body: {} })).status, 200);
+    const ext = await ctx.call("POST", `${later.E}/extend`, { token: t, body: { closesAt: new Date(end + HOUR).toISOString(), reason: "투표율 미달" } });
+    assert.equal(ext.body.status, "OPEN");
+    assert.equal((await list()).body.code, "VOTER_LIST_AFTER_CLOSE");
+    ctx.clock.set(new Date());
+
     // 꺼 둔 선거
     const off = await open({ rules: { revote: false, voterList: { enabled: false } } });
     assert.equal((await ctx.call("GET", `${off.E}/participation`, { token: t })).body.code, "VOTER_LIST_DISABLED");

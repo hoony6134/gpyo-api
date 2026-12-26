@@ -112,8 +112,8 @@ export class ActionsService {
       const e = await this.elections.lock(tx, electionId);
       const now = this.clock.now();
       await this.lifecycle.check(tx, kind, e, payload, now);
-      // 초안을 버리는 일에는 승인을 걸지 않는다: 승인자 수는 확정할 때 잠기는 설정이다.
-      const need = e.status === "DRAFT" ? 0 : approvalsBeyondProposer(e.approvalRules, kind);
+      // 초안을 버리거나 초안의 명부를 고치는 일에는 승인을 걸지 않는다. 초안에서 승인을 거치는 것은 확정뿐이다.
+      const need = e.status === "DRAFT" && kind !== "FREEZE" ? 0 : approvalsBeyondProposer(e.approvalRules, kind);
       if (need === 0) {
         const extra = await this.lifecycle.execute(tx, kind, e, payload, { actorId: user.id, actionId: null, now, approverIds: [] });
         const after = await tx.election.findUniqueOrThrow({ where: { id: electionId } });

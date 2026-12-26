@@ -46,10 +46,10 @@ const forReview = {
 type WithDecision = Prisma.EligibilityRequestGetPayload<{ include: typeof withDecision }>;
 type ForReview = Prisma.EligibilityRequestGetPayload<{ include: typeof forReview }>;
 
-// 심사자의 말은 처리가 끝난 뒤에만 신청자에게 보인다(여럿이 승인하는 동안의 중간 메모는 보이지 않는다)
+// 심사자의 말은 처리가 끝난 뒤에만 신청자에게 보인다(여럿이 승인하는 동안의 중간 메모는 보이지 않고, 선거가 끝나 닫힌 신청에는 결론이 없다)
 const mineOf = (r: WithDecision): MyRequestDto => ({
   id: r.id, kind: r.kind, reason: r.reason ?? "", status: r.status, createdAt: r.createdAt, decidedAt: r.decidedAt,
-  note: r.status === "PENDING" ? null : r.action?.approvals[0]?.note || null,
+  note: r.status === "PENDING" || r.status === "CLOSED" ? null : r.action?.approvals[0]?.note || null,
 });
 
 @Injectable()
@@ -139,13 +139,14 @@ export class RequestsService {
       this.prisma.eligibilityRequest.groupBy({ by: ["status", "kind"], where: { electionId }, _count: { _all: true } }),
       e.electorateMode === "OPEN" ? (e.electorateTotal ?? 0) : this.prisma.electorateEntry.count({ where: { electionId } }),
     ]);
-    const out: RequestSummary = { approved: 0, rejected: 0, pending: 0, approvedByKind: {}, electorate };
+    const out: RequestSummary = { approved: 0, rejected: 0, closed: 0, pending: 0, approvedByKind: {}, electorate };
     for (const g of groups) {
       const n = g._count._all;
       if (g.status === "APPROVED") {
         out.approved += n;
         out.approvedByKind[g.kind] = n;
       } else if (g.status === "REJECTED") out.rejected += n;
+      else if (g.status === "CLOSED") out.closed += n;
       else out.pending += n;
     }
     return out;
@@ -163,7 +164,7 @@ export class RequestsService {
       applicant: r.user,
       mine,
       approvable: r.status === "PENDING" && !mine && !approvedByMe && windowOf(r.election, now) === "OPEN" && standing,
-      decidedBy: r.status === "PENDING" ? null : r.action?.approvals[0]?.approver.name ?? null,
+      decidedBy: r.status === "PENDING" || r.status === "CLOSED" ? null : r.action?.approvals[0]?.approver.name ?? null,
       approvals: approvals.length,
       requiredApprovals: r.action?.requiredApprovals ?? approversOf(r.election.approvalRules, "MANUAL_APPROVAL"),
       approvedByMe,

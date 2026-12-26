@@ -145,7 +145,7 @@ export class CreateElectionRequest {
 
   @ApiPropertyOptional({
     type: Object,
-    description: "행위별 승인자 수(1 = 단독 처리, 최대 5). 키: MANUAL_APPROVAL, ROSTER_CHANGE_AFTER_FREEZE, EXTEND, EARLY_CLOSE, CANCEL, CLOSE_UNOPENED, INVALIDATE, EXPORT_VOTER_LIST. countProposer: 발의자를 승인자 수에 넣을지(기본 false)",
+    description: "행위별 승인자 수(1 = 단독 처리, 최대 5). 키: MANUAL_APPROVAL, ROSTER_CHANGE_AFTER_FREEZE, EXTEND, EARLY_CLOSE, CANCEL, CLOSE_UNOPENED, INVALIDATE, EXPORT_VOTER_LIST, FREEZE, FORCE_TALLY(없으면 CLOSE_UNOPENED 의 수). countProposer: 발의자를 승인자 수에 넣을지(기본 false)",
   })
   @IsOptional() @IsObject()
   approvalRules?: Record<string, unknown>;
@@ -407,6 +407,11 @@ export class VoterContestDto {
   @ApiProperty({ type: [VoterOptionDto], description: "ElectionJson.contests[].options 와 같은 순서" }) options!: VoterOptionDto[];
 }
 
+export class ForcedTallyDto {
+  @ApiProperty({ format: "date-time" }) decidedAt!: Date;
+  @ApiProperty({ description: "선거 관리자가 적은 이유" }) reason!: string;
+}
+
 export class ExtensionDto {
   @ApiProperty({ description: "몇 번째 연장인지 (1부터)" }) round!: number;
   @ApiProperty({ format: "date-time", description: "연장 전의 종료 시각" }) previousClosesAt!: Date;
@@ -436,6 +441,7 @@ export class ElectionDetail {
   @ApiProperty({ type: [ExtensionDto], description: "연장 이력. 연장한 적이 없으면 빈 배열" }) extensions!: ExtensionDto[];
   @ApiProperty({ type: String, format: "date-time", nullable: true, description: "취소·미개표 종결·무효 처리한 시각" }) endedAt!: Date | null;
   @ApiProperty({ type: String, nullable: true, description: "그 사유" }) endedReason!: string | null;
+  @ApiProperty({ type: ForcedTallyDto, nullable: true, description: "개표 기준에 못 미쳤지만 개표하기로 했으면 그 시각과 이유. 아니면 null" }) forcedTally!: ForcedTallyDto | null;
   @ApiProperty({ type: KeyModeDto, nullable: true, description: "개표 위원 키의 방식과 위원 수. 기명투표면 null" }) keyMode!: KeyModeDto | null;
   @ApiProperty({ type: String, nullable: true, description: "선거 공개키 (16진). 전원 방식은 확정한 뒤, 문턱 방식은 키 절차가 끝난 뒤에 정해진다" }) publicKey!: string | null;
   @ApiProperty({ type: ClosingDto, nullable: true, description: "마감 공고. 투표가 끝난 뒤 투표함에서 읽어 적은 게시판의 기록 수와 마지막 체인 해시" }) closing!: ClosingDto | null;
@@ -519,7 +525,8 @@ export class ElectionAdminView {
   @ApiProperty({ type: [ExtensionDto] }) extensions!: ExtensionDto[];
   @ApiProperty({ type: String, format: "date-time", nullable: true }) endedAt!: Date | null;
   @ApiProperty({ type: String, nullable: true }) endedReason!: string | null;
-  @ApiProperty({ type: String, format: "date-time", nullable: true, description: "개표 기준 충족을 확인해 복호화 제출을 연 시각" }) tallyReleasedAt!: Date | null;
+  @ApiProperty({ type: String, format: "date-time", nullable: true, description: "개표 기준 충족을 확인해 복호화 제출을 연 시각. 강제 개표로 열었으면 그 시각" }) tallyReleasedAt!: Date | null;
+  @ApiProperty({ type: ForcedTallyDto, nullable: true, description: "개표 기준에 못 미쳤지만 개표하기로 했으면 그 시각과 이유. 아니면 null" }) forcedTally!: ForcedTallyDto | null;
   @ApiProperty({ type: Number, nullable: true, description: "확정 뒤 제외한 선거인 수" }) excluded!: number | null;
   @ApiProperty({ type: Number, nullable: true, description: "개표 기준(%). 없으면 null" }) quorumPct!: number | null;
   @ApiProperty({ type: Boolean, nullable: true, description: "지금 투표율이 개표 기준을 넘었는지. 기준이 없거나 확정 전이면 null" }) quorumMet!: boolean | null;
@@ -545,6 +552,7 @@ export class ResultResponse {
   @ApiProperty({ type: [ExtensionDto] }) extensions!: ExtensionDto[];
   @ApiProperty({ type: String, format: "date-time", nullable: true }) endedAt!: Date | null;
   @ApiProperty({ type: String, nullable: true, description: "미개표 종결·취소·무효 처리의 사유" }) endedReason!: string | null;
+  @ApiProperty({ type: ForcedTallyDto, nullable: true, description: "개표 기준에 못 미쳤지만 개표하기로 했으면 그 시각과 이유. 아니면 null" }) forcedTally!: ForcedTallyDto | null;
 }
 
 export class OpenBallotBody {

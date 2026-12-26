@@ -9,6 +9,7 @@ import { PrismaService, type Tx } from "../common/prisma.service.js";
 import { RbacService } from "../rbac/rbac.service.js";
 import { contentHash } from "../rosters/roster-parser.js";
 import { SMALL_ELECTORATE } from "./elections.service.js";
+import { expireFreezeRequest } from "./freeze-request.js";
 import { approvalsBeyondProposer, effectiveStatus, type Rules } from "./status.js";
 
 /** 투표 시작 전에 선거인 명부에 할 수 있는 일 */
@@ -253,6 +254,7 @@ export class ElectorateService {
       data: { ...patch, rosterHash, electorateEmpty: frozen && rows.length === 0, electorateTakenAt: e.electorateTakenAt ?? now, ...(tooSmall ? { turnoutRefreshMin: -1 } : {}) },
     });
     await tx.turnoutSnapshot.updateMany({ where: { electionId }, data: { electorate: rows.length } });
+    if (!frozen) await expireFreezeRequest(tx, this.audit, electionId);
     await log(`electorate.${c.op.toLowerCase()}`, {
       ...detail, before, after: rows.length,
       ...(frozen ? { previousRosterHash: e.rosterHash, rosterHash } : {}),
@@ -400,6 +402,7 @@ const rowOf = (r: { studentId: string; name: string; category: string | null; to
  * 공개 게시판에 방금 붙은 표와 그 사람을 짝지을 수 있고, 아직 투표하지 않은 사람의 이름도 실시간으로 나온다.
  * 명부 없는 선거는 참여자를 살펴 무효로 표시하는 것이 자격을 확인하는 유일한 길이라, 꺼 두는 설정(enabled)은 따르지 않는다.
  * 무효 표시는 마감 뒤에만 하므로 투표 중 열람은 명부 없는 선거에서도 whileOpen 을 따른다.
+ * 연장해서 투표가 다시 열리면 다시 막힌다.
  */
 export function participationBlock(e: Election, now: Date): ApiError | null {
   const status = effectiveStatus(e, now);

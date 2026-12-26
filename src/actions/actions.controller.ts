@@ -36,6 +36,27 @@ export class ActionsController {
     return this.actions.run(user, id, "EXTEND", { ...body });
   }
 
+  /**
+   * 확정: 명부를 굳히고 투표함에 등록한다. 승인자 수를 정해 둔 초안이면 승인이 모인 뒤에, 그때의 상태를 다시 확인하고 실행한다.
+   * 승인을 기다리는 동안 초안을 고치면 요청은 만료된다.
+   */
+  @Post("elections/:id/freeze")
+  @HttpCode(200)
+  @RequirePerm("election.freeze", "ELECTION", "id")
+  @ApiOkResponse({ type: ActionResponse })
+  freeze(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: OptionalReasonBody): Promise<ActionResponse> {
+    return this.actions.run(user, id, "FREEZE", { ...body });
+  }
+
+  /** 강제 개표. 투표가 끝났고 개표 기준에 못 미친 선거의 표를 열기로 정한다. 이유는 결과와 함께 공개된다. */
+  @Post("elections/:id/tally/force")
+  @HttpCode(200)
+  @RequirePerm("election.cancel", "ELECTION", "id")
+  @ApiOkResponse({ type: ActionResponse })
+  forceTally(@CurrentUser() user: RequestUser, @Param("id") id: string, @Body() body: ReasonBody): Promise<ActionResponse> {
+    return this.actions.run(user, id, "FORCE_TALLY", { ...body });
+  }
+
   /** 선거 취소. 투표가 끝나기 전까지. */
   @Post("elections/:id/cancel")
   @HttpCode(200)

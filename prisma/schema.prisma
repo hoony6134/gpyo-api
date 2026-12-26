@@ -312,6 +312,9 @@ model Election {
 
   /// 개표 기준을 확인하고 투표함에 복호화 제출을 연 시각 (개표 기준이 있는 비밀투표만)
   tallyReleasedAt DateTime?
+  /// 개표 기준에 못 미쳤지만 개표하기로 한 시각과 그 이유. 결과와 함께 공개한다
+  tallyForcedAt     DateTime?
+  tallyForcedReason String?
   /// 선거인 명부 스냅숏을 뜬 시각. 초안에서 미리 떠서 고칠 수 있다. null 이면 확정할 때 명단에서 뜬다
   electorateTakenAt DateTime?
   /// 확정한 뒤 명부를 비운 상태. 비어 있는 동안에는 시작 시각이 지나도 투표가 열리지 않는다
@@ -510,6 +513,7 @@ enum RequestStatus {
   PENDING
   APPROVED
   REJECTED
+  CLOSED // 선거가 끝나 심사하지 않고 닫힘
 }
 
 model EligibilityRequest {
@@ -541,6 +545,7 @@ enum ActionKind {
   INVALIDATE
   EXPORT_VOTER_LIST
   FREEZE
+  FORCE_TALLY // 개표 기준 미달 강제 개표
 }
 
 enum ActionStatus {

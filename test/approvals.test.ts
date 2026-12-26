@@ -106,7 +106,7 @@ describe("다자 승인", () => {
     assert.equal((await ctx.prisma.election.findUniqueOrThrow({ where: { id: d.electionId } })).status, "CANCELLED");
     assert.equal((await ctx.prisma.pendingAction.findUniqueOrThrow({ where: { id: p.body.action.id } })).status, "EXPIRED");
     const closed = await ctx.prisma.eligibilityRequest.findUniqueOrThrow({ where: { id: req.id } });
-    assert.equal(closed.status, "REJECTED");
+    assert.equal(closed.status, "CLOSED");
     assert.ok(closed.decidedAt);
     assert.equal((await ctx.call("POST", `${E}/actions/${p.body.action.id}/approve`, { token: b.token, body: {} })).body.code, "ACTION_ALREADY_DECIDED");
     const log = await ctx.prisma.auditLog.findFirstOrThrow({ where: { resourceId: d.electionId, action: "election.pending.close" } });
