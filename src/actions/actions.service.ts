@@ -18,7 +18,7 @@ const TX_LONG = { timeout: 60_000, maxWait: 15_000 };
 
 const include = {
   proposer: { select: { name: true } },
-  election: { select: { title: true } },
+  election: { select: { title: true, frozenAt: true } },
   approvals: { orderBy: { createdAt: "asc" }, include: { approver: { select: { name: true } } } },
 } satisfies Prisma.PendingActionInclude;
 type Row = Prisma.PendingActionGetPayload<{ include: typeof include }>;
@@ -42,6 +42,9 @@ const changeOf = (kind: string, p: ActionPayload): ActionChangeDto | null => {
  * 다자 승인 (DESIGN 7.4). 선거 설정(approvalRules)에서 승인자 수가 2 이상인 행위는 바로 실행하지 않고 PendingAction 으로 남긴다.
  * 그 행위의 권한을 가진 다른 사람이 필요한 수만큼 승인하면 마지막 승인과 같은 트랜잭션에서 실행한다.
  * 발의자는 자기 요청을 승인할 수 없고, 한 사람이라도 반려하면 끝난다. 72시간 안에 모이지 않으면 만료된다.
+ *
+ * 승인자 수는 선거를 확정할 때 잠기므로 승인할 사람들도 그때 정해진다: 확정한 뒤에 새로 받은 권한으로는 승인도 반려도 할 수 없다.
+ * 그러지 않으면 권한을 줄 수 있는 관리자 한 명이 발의한 뒤 승인할 사람을 새로 세워 필요한 수를 혼자 채울 수 있다.
  */
 @Injectable()
 export class ActionsService {
@@ -122,9 +125,16 @@ export class ActionsService {
   }
 
   private async load(electionId: string, actionId: string) {
-    const a = await this.prisma.pendingAction.findFirst({ where: { id: actionId, electionId }, select: { kind: true, proposerId: true, payload: true } });
+    const a = await this.prisma.pendingAction.findFirst({
+      where: { id: actionId, electionId }, select: { kind: true, proposerId: true, payload: true, createdAt: true, election: { select: { frozenAt: true } } },
+    });
     if (!a || !isLifecycle(a.kind)) throw notFound("요청을 찾을 수 없습니다.");
-    return { kind: a.kind, proposerId: a.proposerId, permission: permissionFor(a.kind, a.payload) };
+    return { kind: a.kind, proposerId: a.proposerId, permission: permissionFor(a.kind, a.payload), since: a.election.frozenAt ?? a.createdAt };
+  }
+
+  /** 승인할 자격: 선거를 확정하기 전부터(확정 시각이 없으면 요청이 올라오기 전부터) 그 행위의 권한을 갖고 있었는가 */
+  private standing(userId: string, a: { kind: LifecycleKind; payload: Prisma.JsonValue; electionId: string; createdAt: Date; election: { frozenAt: Date | null } }): Promise<boolean> {
+    return this.rbac.heldSince(userId, permissionFor(a.kind, a.payload), { type: "ELECTION", id: a.electionId }, a.election.frozenAt ?? a.createdAt);
   }
 
   /** 승인 또는 반려. 필요한 수가 차면 같은 트랜잭션에서 실행한다. 실행할 수 없게 된 요청은 승인이 실패하고 대기 상태로 남는다. */
@@ -135,6 +145,10 @@ export class ActionsService {
     if (pre.proposerId === user.id) {
       await this.audit.append({ actorId: user.id, action: `${verb}.denied`, resourceType: "ELECTION", resourceId: electionId, detail: { actionId, reason: "SELF" } });
       throw forbidden("자신이 발의한 요청은 스스로 처리할 수 없습니다.", "SELF_APPROVAL");
+    }
+    if (!(await this.rbac.heldSince(user.id, pre.permission, { type: "ELECTION", id: electionId }, pre.since))) {
+      await this.audit.append({ actorId: user.id, action: `${verb}.denied`, resourceType: "ELECTION", resourceId: electionId, detail: { actionId, reason: "NOT_STANDING" } });
+      throw forbidden("선거를 확정한 뒤에 받은 권한으로는 승인하거나 반려할 수 없습니다. 확정할 때부터 권한이 있던 사람이 처리해 주세요.", "APPROVER_NOT_STANDING");
     }
     await this.expireStale({ id: actionId });
     try {
@@ -204,7 +218,7 @@ export class ActionsService {
       await this.audit.append({ actorId: user.id, action: "action.list.denied", resourceType: "ELECTION", resourceId: electionId });
       throw forbidden("이 작업을 할 권한이 없습니다.");
     }
-    return this.page({ electionId }, user, (a) => isLifecycle(a.kind) && perms.has(permissionFor(a.kind, a.payload)));
+    return this.page({ electionId }, user, async (a) => isLifecycle(a.kind) && perms.has(permissionFor(a.kind, a.payload)) && (await this.standing(user.id, { ...a, kind: a.kind })));
   }
 
   /** 내가 승인할 수 있는 모든 선거의 요청과 내가 발의한 요청. */
@@ -223,7 +237,8 @@ export class ActionsService {
     }
     // 목록에 든 것은 내가 발의했거나 내 권한이 닿는 것뿐이다. 발의한 것은 dto 가 canDecide 를 꺼 준다.
     // 명부 수정은 같은 종류(확정 후 명부 변경) 안에서도 선거를 고치는 권한이 따로 있어야 승인할 수 있다.
-    return this.page({ OR: or }, user, (a) =>
-      (a.payload as ActionPayload).op ? this.rbac.can(user.id, "election.edit", { type: "ELECTION", id: a.electionId }) : true);
+    return this.page({ OR: or }, user, async (a) =>
+      isLifecycle(a.kind) && (await this.standing(user.id, { ...a, kind: a.kind }))
+      && ((a.payload as ActionPayload).op ? this.rbac.can(user.id, "election.edit", { type: "ELECTION", id: a.electionId }) : true));
   }
 }

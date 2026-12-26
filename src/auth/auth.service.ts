@@ -170,7 +170,7 @@ export class AuthService {
       const has = await tx.grant.findFirst({ where: { userId, role: "SYSTEM_ADMIN", resourceType: "SYSTEM" } });
       if (has) return; // 회수된 적이 있어도 다시 주지 않는다
       const g = await tx.grant.create({
-        data: { userId, role: "SYSTEM_ADMIN", resourceType: "SYSTEM", grantedById: userId, note: "SYSTEM_ADMIN_SUBS" },
+        data: { userId, role: "SYSTEM_ADMIN", resourceType: "SYSTEM", grantedById: userId, note: "SYSTEM_ADMIN_SUBS", createdAt: this.clock.now() },
       });
       await this.audit.append(
         { actorId: null, action: "grant.bootstrap", resourceType: "SYSTEM", detail: { grantId: g.id, userId, role: "SYSTEM_ADMIN" } },

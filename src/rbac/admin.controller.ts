@@ -153,7 +153,7 @@ export class AdminController {
           }
           const org = await tx.organization.create({ data: { slug, name, createdById: user.id } });
           const grant = sysadmin ? null : await tx.grant.create({
-            data: { userId: user.id, role: "ORG_ADMIN", resourceType: "ORGANIZATION", resourceId: org.id, note: "org.create", grantedById: user.id },
+            data: { userId: user.id, role: "ORG_ADMIN", resourceType: "ORGANIZATION", resourceId: org.id, note: "org.create", grantedById: user.id, createdAt: this.clock.now() },
           });
           await this.audit.append({
             actorId: user.id, action: "org.create", resourceType: "ORGANIZATION", resourceId: org.id,
@@ -316,6 +316,8 @@ export class AdminController {
         data: {
           userId: subject.id, role: body.role ?? null, permission: body.permission ?? null,
           resourceType: target.type, resourceId: target.id, note: body.note ?? null, expiresAt, grantedById: user.id,
+          // 받은 시각은 선거 확정 시각(frozenAt)과 견주므로 같은 시계로 적는다
+          createdAt: this.clock.now(),
         },
       });
       await this.audit.append({

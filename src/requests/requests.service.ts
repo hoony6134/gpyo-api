@@ -41,7 +41,7 @@ const withDecision = {
 const forReview = {
   ...withDecision,
   user: { select: { name: true, studentId: true, email: true } },
-  election: { select: { id: true, title: true, status: true, opensAt: true, closesAt: true, approvalRules: true } },
+  election: { select: { id: true, title: true, status: true, opensAt: true, closesAt: true, approvalRules: true, frozenAt: true } },
 } satisfies Prisma.EligibilityRequestInclude;
 type WithDecision = Prisma.EligibilityRequestGetPayload<{ include: typeof withDecision }>;
 type ForReview = Prisma.EligibilityRequestGetPayload<{ include: typeof forReview }>;
@@ -153,7 +153,7 @@ export class RequestsService {
 
   // ── 심사 ──
 
-  private reviewOf(r: ForReview, viewerId: string, now: Date): ReviewItemDto {
+  private reviewOf(r: ForReview, viewerId: string, now: Date, standing: boolean): ReviewItemDto {
     const mine = r.userId === viewerId;
     const approvals = r.action?.approvals.filter((a) => a.approve) ?? [];
     const approvedByMe = r.status === "PENDING" && approvals.some((a) => a.approverId === viewerId);
@@ -162,7 +162,7 @@ export class RequestsService {
       electionId: r.electionId, electionTitle: r.election.title, electionStatus: effectiveStatus(r.election, now), closesAt: r.election.closesAt,
       applicant: r.user,
       mine,
-      approvable: r.status === "PENDING" && !mine && !approvedByMe && windowOf(r.election, now) === "OPEN",
+      approvable: r.status === "PENDING" && !mine && !approvedByMe && windowOf(r.election, now) === "OPEN" && standing,
       decidedBy: r.status === "PENDING" ? null : r.action?.approvals[0]?.approver.name ?? null,
       approvals: approvals.length,
       requiredApprovals: r.action?.requiredApprovals ?? approversOf(r.election.approvalRules, "MANUAL_APPROVAL"),
@@ -178,7 +178,14 @@ export class RequestsService {
       }),
     ]);
     const now = this.clock.now();
-    return [...pending, ...decided].map((r) => this.reviewOf(r, viewerId, now));
+    // 승인자가 여럿 필요한 선거에서는 확정 전부터 심사 권한이 있던 사람만 처리할 수 있다(선거마다 한 번만 따진다)
+    const standing = new Map<string, Promise<boolean>>();
+    const standingOn = (r: ForReview) => {
+      if ((r.action?.requiredApprovals ?? approversOf(r.election.approvalRules, "MANUAL_APPROVAL")) <= 1) return Promise.resolve(true);
+      if (!standing.has(r.electionId)) standing.set(r.electionId, this.rbac.heldSince(viewerId, "eligibility.review", { type: "ELECTION", id: r.electionId }, r.election.frozenAt ?? r.createdAt));
+      return standing.get(r.electionId)!;
+    };
+    return Promise.all([...pending, ...decided].map(async (r) => this.reviewOf(r, viewerId, now, r.status === "PENDING" ? await standingOn(r) : false)));
   }
 
   /** 내 권한(eligibility.review)이 닿는 선거들의 신청. 권한이 없으면 빈 목록. */
@@ -213,13 +220,25 @@ export class RequestsService {
    */
   async decide(user: RequestUser, electionId: string, requestId: string, approve: boolean, note: string): Promise<DecisionResponse> {
     const action = approve ? "eligibility.approve" : "eligibility.reject";
-    const pre = await this.prisma.eligibilityRequest.findFirst({ where: { id: requestId, electionId }, select: { userId: true } });
+    const pre = await this.prisma.eligibilityRequest.findFirst({
+      where: { id: requestId, electionId },
+      select: { userId: true, createdAt: true, action: { select: { requiredApprovals: true } }, election: { select: { frozenAt: true, approvalRules: true } } },
+    });
     if (!pre) throw notFound("신청을 찾을 수 없습니다.");
     if (pre.userId === user.id) {
       await this.audit.append({
         actorId: user.id, action: `${action}.denied`, resourceType: "ELECTION", resourceId: electionId, detail: { requestId, reason: "SELF" },
       });
       throw forbidden("자기 자신의 신청은 처리할 수 없습니다.", "SELF_REVIEW");
+    }
+    // 승인자가 여럿 필요한 선거: 승인자 수는 확정할 때 잠기므로, 확정한 뒤에 새로 받은 심사 권한으로는 처리할 수 없다.
+    // (그러지 않으면 권한을 줄 수 있는 관리자 한 명이 심사자를 새로 세워 필요한 수를 혼자 채울 수 있다.)
+    const needed = pre.action?.requiredApprovals ?? approversOf(pre.election.approvalRules, "MANUAL_APPROVAL");
+    if (needed > 1 && !(await this.rbac.heldSince(user.id, "eligibility.review", { type: "ELECTION", id: electionId }, pre.election.frozenAt ?? pre.createdAt))) {
+      await this.audit.append({
+        actorId: user.id, action: `${action}.denied`, resourceType: "ELECTION", resourceId: electionId, detail: { requestId, reason: "NOT_STANDING" },
+      });
+      throw forbidden("선거를 확정한 뒤에 받은 권한으로는 이 신청을 처리할 수 없습니다. 확정할 때부터 심사 권한이 있던 사람이 처리해 주세요.", "APPROVER_NOT_STANDING");
     }
 
     try {

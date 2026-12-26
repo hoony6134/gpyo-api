@@ -122,6 +122,17 @@ export class RbacService {
     return until;
   }
 
+  /**
+   * cutoff 보다 먼저 받아 지금도 유효한 부여로 이 권한을 갖고 있는가.
+   * 다자 승인에서 승인할 자격을 따질 때 쓴다: 승인자 수를 잠근 뒤(선거 확정 뒤)에 새로 받은 권한은 세지 않는다.
+   */
+  async heldSince(userId: string, perm: Permission, ref: ResourceRef, cutoff: Date): Promise<boolean> {
+    const scopes = new Set((await this.chain(ref)).map(key));
+    return (await this.activeGrants(userId)).some(
+      (g) => g.createdAt < cutoff && grantAllows(g, perm) && scopes.has(key({ type: g.resourceType, id: g.resourceId })),
+    );
+  }
+
   async can(userId: string, perm: Permission, ref: ResourceRef): Promise<boolean> {
     return (await this.permissionsOn(userId, ref)).has(perm);
   }

@@ -209,6 +209,44 @@ describe("다자 승인", () => {
     ctx.clock.set(new Date());
   });
 
+  it("확정한 뒤에 새로 받은 권한으로는 승인도 반려도 할 수 없다: 발의자가 승인할 사람을 세워 수를 채울 수 없다", async () => {
+    // 확정 전에 이 선거의 관리자로 세운 사람은 승인할 수 있다
+    const d = await setupDraft(ctx, org, { count: 4, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, approvalRules: { CANCEL: 3 } });
+    const E = `/elections/${d.electionId}`;
+    const onElection = (userId: string) => ctx.call("POST", "/grants", { token: a.token, body: { userId, role: "ELECTION_ADMIN", resourceType: "ELECTION", resourceId: d.electionId } });
+    const early = await ctx.login(sid(810), "확정 전 관리자");
+    assert.equal((await onElection(early.id)).status, 201);
+    await freeze(ctx, org, d);
+
+    const p = await ctx.call("POST", `${E}/cancel`, { token: a.token, body: { reason: "개인 사정" } });
+    assert.equal(p.status, 200);
+    const id = p.body.action.id;
+    assert.equal(p.body.action.requiredApprovals, 3);
+
+    // 발의한 사람이 승인할 사람 셋을 새로 세운다
+    const late = await Promise.all([811, 812, 813].map((n) => ctx.login(sid(n), `새 관리자 ${n}`)));
+    for (const u of late) assert.equal((await onElection(u.id)).status, 201);
+    for (const u of late) {
+      for (const verb of ["approve", "reject"]) {
+        const r = await ctx.call("POST", `${E}/actions/${id}/${verb}`, { token: u.token, body: { note: "x" } });
+        assert.equal(r.status, 403, verb);
+        assert.equal(r.body.code, "APPROVER_NOT_STANDING");
+      }
+      // 요청은 보이지만 처리할 수 없다고 나온다
+      assert.deepEqual((await ctx.call("GET", `${E}/actions`, { token: u.token })).body.map((x: { id: string; canDecide: boolean }) => [x.id, x.canDecide]), [[id, false]]);
+      assert.deepEqual((await ctx.call("GET", "/pending-actions", { token: u.token })).body.map((x: { id: string; canDecide: boolean }) => [x.id, x.canDecide]), [[id, false]]);
+    }
+    assert.equal((await ctx.prisma.election.findUniqueOrThrow({ where: { id: d.electionId } })).status, "FROZEN", "취소되지 않았다");
+    const denied = (await actions(d.electionId)).filter((x) => x.action.endsWith(".denied"));
+    assert.equal(denied.length, 6);
+    assert.ok(denied.every((x) => (x.detail as { reason: string }).reason === "NOT_STANDING"));
+
+    // 확정할 때부터 권한이 있던 세 사람이 승인하면 실행된다
+    for (const u of [b, c]) assert.equal((await ctx.call("POST", `${E}/actions/${id}/approve`, { token: u.token, body: {} })).body.action.status, "PENDING");
+    const done = await ctx.call("POST", `${E}/actions/${id}/approve`, { token: early.token, body: {} });
+    assert.deepEqual({ st: done.body.action.status, status: done.body.status }, { st: "EXECUTED", status: "CANCELLED" });
+  });
+
   it("초안을 버리는 데에는 승인을 걸지 않고, 승인자 수는 확정 뒤에 바꿀 수 없다", async () => {
     const d = await setupDraft(ctx, org, { approvalRules: { CANCEL: 3 } });
     const E = `/elections/${d.electionId}`;

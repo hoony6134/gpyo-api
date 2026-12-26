@@ -64,4 +64,34 @@ describe("수동 승인의 다자 승인", () => {
     // 수동 승인의 처리 기록은 선거 진행 요청 목록에 섞이지 않는다
     assert.deepEqual((await ctx.call("GET", `${E}/actions`, { token: a.token })).body, []);
   });
+
+  it("승인자가 여럿 필요한 선거에서는 확정한 뒤에 세운 심사자가 승인 수를 채울 수 없다", async () => {
+    const { d, E } = await open({ approvalRules: { MANUAL_APPROVAL: 2 } });
+    const base = `${E}/eligibility-requests`;
+    const applicant = await ctx.login(sid(130), "지인");
+    const rid = (await ctx.call("POST", base, { token: applicant.token, body: { reason: "넣어 주세요" } })).body.id;
+    // 관리자가 한 번 승인하고, 두 번째 승인을 채워 줄 심사자를 새로 세운다
+    assert.equal((await ctx.call("POST", `${base}/${rid}/approve`, { token: a.token, body: {} })).body.status, "PENDING");
+    const late = await ctx.login(sid(131), "새 심사자");
+    const g = await ctx.call("POST", "/grants", { token: a.token, body: { userId: late.id, role: "ELIGIBILITY_REVIEWER", resourceType: "ELECTION", resourceId: d.electionId } });
+    assert.equal(g.status, 201);
+    assert.equal((await ctx.call("GET", base, { token: late.token })).body[0].approvable, false);
+    for (const verb of ["approve", "reject"]) {
+      const r = await ctx.call("POST", `${base}/${rid}/${verb}`, { token: late.token, body: { note: "x" } });
+      assert.equal(r.status, 403, verb);
+      assert.equal(r.body.code, "APPROVER_NOT_STANDING");
+    }
+    assert.equal(await ctx.prisma.electorateEntry.count({ where: { electionId: d.electionId } }), 4);
+    // 확정할 때부터 심사 권한이 있던 사람이 승인하면 들어간다
+    assert.equal((await ctx.call("POST", `${base}/${rid}/approve`, { token: b.token, body: {} })).body.status, "APPROVED");
+
+    // 승인자 한 명으로 충분한 선거에서는 나중에 세운 심사자도 처리한다(지킬 승인 수가 없다)
+    const single = await open();
+    const sbase = `${single.E}/eligibility-requests`;
+    const other = await ctx.login(sid(132), "최신청");
+    const rid2 = (await ctx.call("POST", sbase, { token: other.token, body: { reason: "넣어 주세요" } })).body.id;
+    const late2 = await ctx.login(sid(133), "새 심사자2");
+    await ctx.call("POST", "/grants", { token: a.token, body: { userId: late2.id, role: "ELIGIBILITY_REVIEWER", resourceType: "ELECTION", resourceId: single.d.electionId } });
+    assert.equal((await ctx.call("POST", `${sbase}/${rid2}/approve`, { token: late2.token, body: {} })).body.status, "APPROVED");
+  });
 });

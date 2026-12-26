@@ -338,6 +338,8 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
   });
 
   it("다자 승인: 확정 후 명부 변경의 승인자 수가 2 이상이면 다른 사람이 승인해야 표시된다", async () => {
+    // 승인할 사람은 선거를 확정하기 전에 세워 둔다: 확정한 뒤에 받은 권한으로는 승인할 수 없다
+    const second = await member(ctx, org, 950);
     const m = await open({ approvalRules: { ROSTER_CHANGE_AFTER_FREEZE: 2, countProposer: true } });
     for (const n of [51, 52, 53]) await vote(m, n);
     await close(m);
@@ -352,7 +354,8 @@ describe("명부 없는 선거 (로그인한 모든 사용자)", () => {
     assert.equal(await ctx.prisma.electorateEntry.count({ where: { electionId: m.id, invalidAt: { not: null } } }), 0);
     const self = await ctx.call("POST", `${m.E}/actions/${asked.body.action.id}/approve`, { token: t, body: {} });
     assert.equal(self.body.code, "SELF_APPROVAL");
-    const second = await member(ctx, org, 950);
+    const late = await member(ctx, org, 951);
+    assert.equal((await ctx.call("POST", `${m.E}/actions/${asked.body.action.id}/approve`, { token: late.token, body: {} })).body.code, "APPROVER_NOT_STANDING");
     const ok = await ctx.call("POST", `${m.E}/actions/${asked.body.action.id}/approve`, { token: second.token, body: {} });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     assert.deepEqual({ status: ok.body.action.status, invalid: ok.body.invalid, valid: ok.body.valid }, { status: "EXECUTED", invalid: 2, valid: 1 });
