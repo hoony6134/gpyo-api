@@ -8,6 +8,8 @@
 - 문항 유형은 하나 고르기(`SINGLE`), 찬반(`YES_NO`), 순위 선택(`RANKED`)입니다. 순위 선택은 후보 3명 이상에서 1·2순위를 받고, 조합별 표 수에서 탈락·이양을 계산해 결과에 싣습니다(`src/elections/ranked.ts`).
 - 암호 규약은 [gpyo-crypto/PROTOCOL.md](https://github.com/hoony6134/gpyo-crypto/blob/main/PROTOCOL.md) 입니다. 암호 코드는 여기서 다시 구현하지 않고 `gpyo-crypto` 를 그대로 씁니다.
 
+운영 주소는 `https://api.vote.gist-house.org/v1` 입니다(`https://gpyo-api.vercel.app/v1` 도 같은 서비스입니다).
+
 ## 실행
 
 `gpyo-crypto` 는 깃 주소(커밋 고정)로 받습니다. 따로 빌드할 필요가 없습니다.
