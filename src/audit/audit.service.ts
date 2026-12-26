@@ -2,7 +2,7 @@ import { Injectable } from "@nestjs/common";
 import type { AuditLog, Prisma } from "@prisma/client";
 import { canonicalJson, sha256Hex } from "../common/canonical.js";
 import { Clock } from "../common/clock.js";
-import { PrismaService, type Tx } from "../common/prisma.service.js";
+import { deferToCommit, PrismaService, type Tx } from "../common/prisma.service.js";
 
 export type AuditEvent = {
   /** 행위자의 내부 사용자 id. 학번·이름은 적지 않는다. 시스템 동작이면 null */
@@ -49,31 +49,54 @@ export function auditHash(r: Hashed): string {
 export class AuditService {
   constructor(private readonly prisma: PrismaService, private readonly clock: Clock) {}
 
+  /** 트랜잭션마다 커밋 직전에 덧붙일 줄들 */
+  private readonly pending = new WeakMap<object, AuditEvent[]>();
+
   /**
    * 감사 로그 한 줄을 덧붙인다. tx 를 주면 그 트랜잭션 안에서 쓴다(행위와 기록이 함께 반영되거나 함께 취소된다).
    * 거부 기록처럼 본 작업이 취소되어도 남아야 하는 것은 tx 없이 부른다.
+   *
+   * tx 를 준 줄은 모아 두었다가 그 트랜잭션이 커밋되기 직전에 한꺼번에 쓴다. 덧붙이기는 체인을 한 줄로 세우는 전역 잠금을 잡고
+   * 그 잠금은 트랜잭션이 끝나야 풀리므로, 중간에 쓰면 그 뒤의 일(투표함 호출처럼 몇 초씩 걸릴 수 있는 일)이 끝날 때까지
+   * 다른 모든 선거의 기록과 투표권 발급이 기다리게 된다. 그래서 같은 트랜잭션 안에서 방금 쓴 줄을 다시 읽을 수는 없다.
    */
   async append(e: AuditEvent, tx?: Tx): Promise<void> {
-    if (tx) return this.appendIn(tx, e);
-    await this.prisma.$transaction((t) => this.appendIn(t, e));
+    if (!tx) {
+      await this.prisma.$transaction((t) => this.appendIn(t, [e]));
+      return;
+    }
+    const waiting = this.pending.get(tx);
+    if (waiting) {
+      waiting.push(e);
+      return;
+    }
+    const events = [e];
+    const deferred = deferToCommit(tx, async (t) => {
+      this.pending.delete(tx);
+      await this.appendIn(t, events);
+    });
+    if (deferred) this.pending.set(tx, events);
+    else await this.appendIn(tx, events);
   }
 
-  private async appendIn(tx: Tx, e: AuditEvent): Promise<void> {
+  private async appendIn(tx: Tx, events: AuditEvent[]): Promise<void> {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${LOCK_KEY})`;
     const last = await tx.auditLog.findFirst({ orderBy: { seq: "desc" }, select: { hash: true } });
-    const row = {
-      prevHash: last?.hash ?? AUDIT_GENESIS,
-      at: this.clock.now(),
-      actorId: e.actorId ?? null,
-      action: e.action,
-      resourceType: e.resourceType,
-      resourceId: e.resourceId ?? null,
-      // DB(jsonb)에서 읽은 값과 같은 모양이 되도록 한 번 직렬화한다
-      detail: e.detail ? (JSON.parse(JSON.stringify(e.detail)) as Prisma.JsonObject) : null,
-    };
-    await tx.auditLog.create({
-      data: { ...row, detail: row.detail ?? undefined, hash: auditHash(row) },
-    });
+    let prevHash = last?.hash ?? AUDIT_GENESIS;
+    for (const e of events) {
+      const row = {
+        prevHash,
+        at: this.clock.now(),
+        actorId: e.actorId ?? null,
+        action: e.action,
+        resourceType: e.resourceType,
+        resourceId: e.resourceId ?? null,
+        // DB(jsonb)에서 읽은 값과 같은 모양이 되도록 한 번 직렬화한다
+        detail: e.detail ? (JSON.parse(JSON.stringify(e.detail)) as Prisma.JsonObject) : null,
+      };
+      prevHash = auditHash(row);
+      await tx.auditLog.create({ data: { ...row, detail: row.detail ?? undefined, hash: prevHash } });
+    }
   }
 
   /**
