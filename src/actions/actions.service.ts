@@ -8,6 +8,7 @@ import { isUniqueViolation, PrismaService } from "../common/prisma.service.js";
 import { ElectionsService } from "../elections/elections.service.js";
 import { type ActionPayload, KIND_PERMISSION, LIFECYCLE_KINDS, type LifecycleKind, LifecycleService, permissionFor } from "../elections/lifecycle.service.js";
 import { approvalsBeyondProposer, effectiveStatus } from "../elections/status.js";
+import type { Permission } from "../rbac/permissions.js";
 import { grantAllows, RbacService } from "../rbac/rbac.service.js";
 import type { ActionChangeDto, ActionResponse, PendingActionDto } from "./dto.js";
 
@@ -24,6 +25,10 @@ const include = {
 type Row = Prisma.PendingActionGetPayload<{ include: typeof include }>;
 
 const isLifecycle = (k: string): k is LifecycleKind => (LIFECYCLE_KINDS as readonly string[]).includes(k);
+
+/** 명부의 사람(학번·이름)을 볼 수 있는 권한. 이 가운데 하나도 없는 사람에게는 명부를 바꾸는 요청의 대상과 사유를 가린다. */
+const PEOPLE_PERMISSIONS: readonly Permission[] = ["electorate.view", "eligibility.review", "election.edit"];
+const NO_PEOPLE = { studentId: null, name: null, category: null, was: null, rosterLabel: null, categoryFilter: null };
 
 /** 승인하는 사람이 볼 명부 변경 내용. 선거인 제외와 투표 시작 전 명부 수정에만 있다. */
 const changeOf = (kind: string, p: ActionPayload): ActionChangeDto | null => {
@@ -57,13 +62,21 @@ export class ActionsService {
     private readonly lifecycle: LifecycleService,
   ) {}
 
-  private dto(a: Row, viewerId: string, canAct: boolean): PendingActionDto {
+  /**
+   * seesPeople: 보는 사람이 명부의 사람을 볼 수 있는가(PEOPLE_PERMISSIONS 가운데 하나를 가졌거나 자기가 발의했다).
+   * 아니면 명부를 바꾸는 요청에서 학번·이름·분류와 사유를 뺀다: 참관인은 명부를 볼 수 없는데, 요청 목록으로 개별 학생을 보게 되면 안 된다.
+   */
+  private dto(a: Row, viewerId: string, canAct: boolean, seesPeople: boolean): PendingActionDto {
     const p = a.payload as ActionPayload;
     const yes = a.approvals.filter((x) => x.approve);
     const mine = a.proposerId === viewerId;
+    const full = changeOf(a.kind, p);
+    const redacted = full !== null && !seesPeople && !mine;
     return {
       id: a.id, electionId: a.electionId, electionTitle: a.election.title, kind: a.kind, status: a.status,
-      reason: p.reason ?? "", closesAt: p.closesAt ?? null, change: changeOf(a.kind, p),
+      reason: redacted ? "" : (p.reason ?? ""), closesAt: p.closesAt ?? null,
+      change: redacted ? { op: full.op, ...(full.count !== undefined ? { count: full.count } : {}), ...NO_PEOPLE } : full,
+      redacted,
       proposerId: a.proposerId, proposerName: a.proposer.name,
       requiredApprovals: a.requiredApprovals, approvalCount: yes.length,
       approvals: a.approvals.map((x) => ({ approverId: x.approverId, approverName: x.approver.name, approve: x.approve, note: x.note, at: x.createdAt })),
@@ -120,7 +133,7 @@ export class ActionsService {
         actorId: user.id, action: "action.propose", resourceType: "ELECTION", resourceId: electionId,
         detail: { actionId: created.id, kind, requiredApprovals: need, ...(payload.closesAt ? { closesAt: payload.closesAt } : {}), ...(payload.op ? { op: payload.op } : {}), ...(payload.mark ? { mark: payload.mark, count: payload.entryIds?.length ?? 0 } : {}) },
       }, tx);
-      return { id: electionId, status: effectiveStatus(e, now), action: this.dto(created, user.id, true) };
+      return { id: electionId, status: effectiveStatus(e, now), action: this.dto(created, user.id, true, true) };
     }, TX_LONG);
   }
 
@@ -178,7 +191,7 @@ export class ActionsService {
         }, tx);
         const after = await tx.election.findUniqueOrThrow({ where: { id: electionId } });
         const row = await tx.pendingAction.findUniqueOrThrow({ where: { id: actionId }, include });
-        return { id: electionId, status: effectiveStatus(after, now), action: this.dto(row, user.id, true), ...extra };
+        return { id: electionId, status: effectiveStatus(after, now), action: this.dto(row, user.id, true, true), ...extra };
       }, TX_LONG);
     } catch (err) {
       if (isUniqueViolation(err)) throw conflict("ALREADY_APPROVED", "이미 승인한 요청입니다.");
@@ -197,18 +210,20 @@ export class ActionsService {
       if (changed.count !== 1) throw conflict("ACTION_ALREADY_DECIDED", "이미 처리된 요청입니다.");
       await this.audit.append({ actorId: user.id, action: "action.withdraw", resourceType: "ELECTION", resourceId: electionId, detail: { actionId, kind: pre.kind } }, tx);
       const row = await tx.pendingAction.findUniqueOrThrow({ where: { id: actionId }, include });
-      return { id: electionId, status: effectiveStatus(e, this.clock.now()), action: this.dto(row, user.id, true) };
+      return { id: electionId, status: effectiveStatus(e, this.clock.now()), action: this.dto(row, user.id, true, true) };
     });
   }
 
-  private async page(where: Prisma.PendingActionWhereInput, user: RequestUser, canAct: (a: Row) => boolean | Promise<boolean>): Promise<PendingActionDto[]> {
+  private async page(
+    where: Prisma.PendingActionWhereInput, user: RequestUser, canAct: (a: Row) => boolean | Promise<boolean>, seesPeople: (a: Row) => boolean | Promise<boolean>,
+  ): Promise<PendingActionDto[]> {
     const kinds = { kind: { in: [...LIFECYCLE_KINDS] } };
     await this.expireStale({ AND: [where, kinds] });
     const [pending, recent] = await Promise.all([
       this.prisma.pendingAction.findMany({ where: { AND: [where, kinds, { status: "PENDING" }] }, orderBy: { createdAt: "asc" }, include }),
       this.prisma.pendingAction.findMany({ where: { AND: [where, kinds, { status: { not: "PENDING" } }] }, orderBy: { createdAt: "desc" }, take: RECENT, include }),
     ]);
-    return Promise.all([...pending, ...recent].map(async (a) => this.dto(a, user.id, await canAct(a))));
+    return Promise.all([...pending, ...recent].map(async (a) => this.dto(a, user.id, await canAct(a), await seesPeople(a))));
   }
 
   /** 한 선거의 요청: 대기 중인 것 전부와 최근에 끝난 것. 그 선거의 관리 화면을 볼 수 있는 사람에게 보인다. */
@@ -218,7 +233,12 @@ export class ActionsService {
       await this.audit.append({ actorId: user.id, action: "action.list.denied", resourceType: "ELECTION", resourceId: electionId });
       throw forbidden("이 작업을 할 권한이 없습니다.");
     }
-    return this.page({ electionId }, user, async (a) => isLifecycle(a.kind) && perms.has(permissionFor(a.kind, a.payload)) && (await this.standing(user.id, { ...a, kind: a.kind })));
+    const seesPeople = PEOPLE_PERMISSIONS.some((p) => perms.has(p));
+    return this.page(
+      { electionId }, user,
+      async (a) => isLifecycle(a.kind) && perms.has(permissionFor(a.kind, a.payload)) && (await this.standing(user.id, { ...a, kind: a.kind })),
+      () => seesPeople,
+    );
   }
 
   /** 내가 승인할 수 있는 모든 선거의 요청과 내가 발의한 요청. */
@@ -237,8 +257,9 @@ export class ActionsService {
     }
     // 목록에 든 것은 내가 발의했거나 내 권한이 닿는 것뿐이다. 발의한 것은 dto 가 canDecide 를 꺼 준다.
     // 명부 수정은 같은 종류(확정 후 명부 변경) 안에서도 선거를 고치는 권한이 따로 있어야 승인할 수 있다.
+    // 여기에 든 명부 요청은 내가 발의했거나 자격 심사 권한(eligibility.review)이 닿는 것이므로 대상을 가리지 않는다.
     return this.page({ OR: or }, user, async (a) =>
       isLifecycle(a.kind) && (await this.standing(user.id, { ...a, kind: a.kind }))
-      && ((a.payload as ActionPayload).op ? this.rbac.can(user.id, "election.edit", { type: "ELECTION", id: a.electionId }) : true));
+      && ((a.payload as ActionPayload).op ? this.rbac.can(user.id, "election.edit", { type: "ELECTION", id: a.electionId }) : true), () => true);
   }
 }

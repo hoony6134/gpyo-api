@@ -7,10 +7,16 @@ import { AuditService } from "../audit/audit.service.js";
 import { GrantDto, grantDto, UserDto } from "../auth/auth.controller.js";
 import { CurrentUser, RequirePerm, type RequestUser } from "../auth/decorators.js";
 import { Clock } from "../common/clock.js";
-import { badRequest, conflict, forbidden, notFound } from "../common/errors.js";
+import { ApiError, badRequest, conflict, forbidden, notFound } from "../common/errors.js";
 import { isUniqueViolation, PrismaService, type Tx } from "../common/prisma.service.js";
+import { VisibilityService } from "../elections/visibility.js";
 import { ELECTION_SCOPE_ROLES, isPermission, ORG_LOCK_KEY, type Permission, ROLE_PERMISSIONS, SYSTEM_SCOPE_ROLES } from "./permissions.js";
-import { looksLikeOrgId, RbacService, type ResourceRef } from "./rbac.service.js";
+import { grantAllows, looksLikeOrgId, RbacService, type ResourceRef } from "./rbac.service.js";
+
+/** 사용자를 찾을 수 있는 권한: 권한을 주는 사람과 개표 위원을 지정하는 사람 */
+const USER_LOOKUP_PERMISSIONS: readonly Permission[] = ["grant.manage", "election.edit"];
+/** 한 사람이 한 시간에 사용자를 찾을 수 있는 횟수. verified: 시스템 범위나 확인된 단체의 권한이 있는 사람 */
+export const USER_LOOKUPS_PER_HOUR = { verified: 300, other: 30 };
 
 export class CreateOrgRequest {
   @ApiPropertyOptional({ example: "house", description: "주소에 쓰는 짧은 이름 (영문 소문자·숫자·-). 보내지 않으면 서버가 정한다" })
@@ -128,7 +134,16 @@ export class AdminController {
     private readonly rbac: RbacService,
     private readonly audit: AuditService,
     private readonly clock: Clock,
+    private readonly visibility: VisibilityService,
   ) {}
+
+  /**
+   * 선거를 경로(`elections/:id`)가 아니라 쿼리나 본문으로 가리키는 요청도 공개 범위의 문을 먼저 지난다:
+   * 볼 수 없는 선거에는 권한이 없다는 403 이 아니라 없는 선거와 같은 404 로 답한다(403 과 404 의 차이로 선거가 있는지 알 수 없도록).
+   */
+  private async gate(user: RequestUser, type: string | undefined, id: string | null | undefined): Promise<void> {
+    if (type === "ELECTION") await this.visibility.gate(user, id ?? "");
+  }
 
   // ── 조직 ──
 
@@ -250,20 +265,60 @@ export class AdminController {
 
   // ── 사용자 찾기 (권한 부여·개표 위원 지정용) ──
 
-  /** 학번이나 이메일(전체 일치)로 로그인한 적이 있는 사용자를 찾는다. 어떤 권한이든 하나라도 가진 사람만 쓸 수 있다. */
+  /**
+   * 학번이나 이메일(전체 일치)로 로그인한 적이 있는 사용자를 찾는다. 권한을 주거나 개표 위원을 지정하려는 사람을 위한 것이다.
+   *
+   * - 권한을 줄 수 있거나(grant.manage) 선거를 고칠 수 있는(election.edit) 사람만 쓴다. 참관·감사 같은 권한으로는 쓸 수 없다.
+   * - 답에는 내부 id 와 이름, 그리고 찾을 때 넣은 값만 싣는다: 학번으로 찾으면 메일을, 메일로 찾으면 학번을 알려 주지 않는다.
+   * - 한 사람이 한 시간에 찾을 수 있는 횟수에 끝을 둔다. 단체는 누구나 만들 수 있으므로, 확인된 단체나 시스템 범위의 권한이
+   *   없는 사람(자기가 만든 단체, 개인 공간의 선거)은 더 적게 찾을 수 있다. 학번은 한 해에 1,000개뿐이라 끝이 없으면 전부 훑을 수 있다.
+   */
   @Get("users")
   @ApiOkResponse({ type: [UserDto] })
   async findUsers(@CurrentUser() user: RequestUser, @Query("studentId") studentId?: string, @Query("email") email?: string): Promise<UserDto[]> {
-    if ((await this.rbac.activeGrants(user.id)).length === 0) {
+    const grants = (await this.rbac.activeGrants(user.id)).filter((g) => USER_LOOKUP_PERMISSIONS.some((p) => grantAllows(g, p)));
+    if (grants.length === 0) {
       await this.audit.append({ actorId: user.id, action: "user.lookup.denied", resourceType: "SYSTEM" });
       throw forbidden("이 작업을 할 권한이 없습니다.");
     }
+    if (typeof studentId !== "string") studentId = undefined;
+    if (typeof email !== "string") email = undefined;
     if (!studentId && !email) throw badRequest("studentId 나 email 을 지정해 주세요.");
-    const users = await this.prisma.user.findMany({
-      where: studentId ? { studentId, studentIdVerified: true } : { email: { equals: email!.trim(), mode: "insensitive" } }, take: 10,
+    if ((studentId ?? "").length > 32 || (email ?? "").length > 254) throw badRequest("studentId 나 email 이 너무 깁니다.");
+    const limit = (await this.onVerifiedScope(grants)) ? USER_LOOKUPS_PER_HOUR.verified : USER_LOOKUPS_PER_HOUR.other;
+    const since = new Date(this.clock.now().getTime() - 3_600_000);
+    const users = await this.prisma.$transaction(async (tx) => {
+      // 같은 사람의 조회를 한 줄로 세운다: 동시에 여러 번 보내 횟수를 넘길 수 없도록
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"gpyo/user-lookup/" + user.id}))`;
+      const used = await tx.auditLog.count({ where: { actorId: user.id, action: "user.lookup", at: { gt: since } } });
+      if (used >= limit) {
+        // 거부 기록은 한 시간에 한 줄만 남긴다(거부된 요청으로 감사 로그를 불릴 수 없도록)
+        const noted = await tx.auditLog.count({ where: { actorId: user.id, action: "user.lookup.denied", at: { gt: since } } });
+        if (noted === 0) await this.audit.append({ actorId: user.id, action: "user.lookup.denied", resourceType: "SYSTEM", detail: { reason: "RATE", limit } }, tx);
+        return null;
+      }
+      const found = await tx.user.findMany({
+        where: studentId ? { studentId, studentIdVerified: true } : { email: { equals: email!.trim(), mode: "insensitive" } }, take: 10,
+      });
+      await this.audit.append({ actorId: user.id, action: "user.lookup", resourceType: "SYSTEM", detail: { found: found.map((u) => u.id) } }, tx);
+      return found;
     });
-    await this.audit.append({ actorId: user.id, action: "user.lookup", resourceType: "SYSTEM", detail: { found: users.map((u) => u.id) } });
-    return users.map((u) => ({ id: u.id, name: u.name, email: u.email, studentId: u.studentId }));
+    if (users === null) {
+      throw new ApiError(429, "TOO_MANY_LOOKUPS", "사용자를 너무 자주 찾았습니다. 한 시간쯤 뒤에 다시 시도해 주세요.");
+    }
+    return users.map((u) => ({ id: u.id, name: u.name, email: studentId ? "" : u.email, studentId: studentId ? u.studentId : null }));
+  }
+
+  /** 이 부여들 가운데 시스템 범위이거나 확인된 단체(와 그 단체의 선거·선거 묶음)에 걸린 것이 있는가 */
+  private async onVerifiedScope(grants: { resourceType: ResourceType; resourceId: string | null }[]): Promise<boolean> {
+    if (grants.some((g) => g.resourceType === "SYSTEM")) return true;
+    const ids = (type: ResourceType) => grants.filter((g) => g.resourceType === type && g.resourceId).map((g) => g.resourceId!);
+    const [elections, events] = await Promise.all([
+      this.prisma.election.findMany({ where: { id: { in: ids("ELECTION") } }, select: { orgId: true } }),
+      this.prisma.electionEvent.findMany({ where: { id: { in: ids("ELECTION_EVENT") } }, select: { orgId: true } }),
+    ]);
+    const orgIds = [...ids("ORGANIZATION"), ...elections.map((e) => e.orgId), ...events.map((e) => e.orgId)];
+    return (await this.prisma.organization.count({ where: { id: { in: orgIds }, personal: false, verifiedAt: { not: null } } })) > 0;
   }
 
   // ── 권한 부여 ──
@@ -282,6 +337,7 @@ export class AdminController {
       throw badRequest("시스템 범위에는 시스템 관리자와 감사 역할만 줄 수 있습니다.", "ROLE_NOT_FOR_SYSTEM");
     }
 
+    await this.gate(user, body.resourceType, body.resourceId);
     const scopes = await this.rbac.chain({ type: body.resourceType, id: body.resourceId ?? null });
     const target = scopes[0];
     await this.rbac.require(user.id, "grant.manage", target);
@@ -378,6 +434,7 @@ export class AdminController {
     @Query("resourceId") resourceId?: string,
   ): Promise<GrantListItem[]> {
     if (!resourceType || !(resourceType in ResourceType)) throw badRequest("resourceType 을 지정해 주세요.");
+    await this.gate(user, resourceType, resourceId);
     const target = (await this.rbac.chain({ type: resourceType as ResourceType, id: resourceId ?? null }))[0];
     await this.rbac.require(user.id, "grant.manage", target);
     const now = this.clock.now();
@@ -475,6 +532,7 @@ export class AdminController {
     @Query("order") order?: string,
     @Query("before") before?: string,
   ): Promise<AuditPage> {
+    if (electionId) await this.gate(user, "ELECTION", electionId);
     await this.rbac.require(user.id, "audit.view", electionId ? { type: "ELECTION", id: electionId } : { type: "SYSTEM", id: null });
     const take = Math.min(Math.max(Number(limit) || 100, 1), 500);
     if (after !== undefined && !/^\d+$/.test(after)) throw badRequest("after 는 숫자여야 합니다.");

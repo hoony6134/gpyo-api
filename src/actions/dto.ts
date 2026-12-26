@@ -70,6 +70,7 @@ export class PendingActionDto {
   @ApiProperty() reason!: string;
   @ApiProperty({ type: String, format: "date-time", nullable: true, description: "연장이면 새 종료 시각" }) closesAt!: string | null;
   @ApiProperty({ type: ActionChangeDto, nullable: true, description: "명부를 바꾸는 요청이면 그 내용" }) change!: ActionChangeDto | null;
+  @ApiProperty({ description: "명부를 볼 권한이 없는 사람에게는 명부를 바꾸는 요청의 대상(학번·이름·분류)과 사유를 싣지 않는다. 그렇게 가렸으면 true" }) redacted!: boolean;
   @ApiProperty() proposerId!: string;
   @ApiProperty() proposerName!: string;
   @ApiProperty({ description: "발의자 말고 필요한 승인 수" }) requiredApprovals!: number;

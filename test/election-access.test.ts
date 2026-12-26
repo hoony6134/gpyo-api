@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { USER_LOOKUPS_PER_HOUR } from "../src/rbac/admin.controller.js";
 import { type Ctx, freeze, type Org, setupDraft, setupOrg, sid, startApp } from "./helpers.js";
 
 const HOUR = 3_600_000;
@@ -106,5 +107,33 @@ describe("선거별 권한", () => {
     assert.deepEqual((await ctx.call("GET", "/users?email=nobody%40gm.gist.ac.kr", { token: t })).body, []);
     assert.equal((await ctx.call("GET", "/users", { token: t })).status, 400);
     assert.equal((await ctx.call("GET", `/users?email=${encodeURIComponent(`s${sid(306)}@gm.gist.ac.kr`)}`, { token: u.token })).status, 403);
+    // 답에는 내부 id 와 이름, 그리고 찾을 때 넣은 값만 있다
+    assert.deepEqual(byId.body, [{ id: u.id, name: "한이메일", email: "", studentId: sid(306) }]);
+    assert.deepEqual(byEmail.body, [{ id: u.id, name: "한이메일", email: `s${sid(306)}@gm.gist.ac.kr`, studentId: null }]);
+  });
+
+  it("사용자 찾기: 권한을 주거나 선거를 고칠 수 있는 사람만, 한 시간에 정해진 횟수까지만", async () => {
+    const { d } = await open();
+    const lookups = (actorId: string, action = "user.lookup") => ctx.prisma.auditLog.count({ where: { actorId, action } });
+    const find = (token: string, n: number) => ctx.call("GET", `/users?studentId=${sid(n)}`, { token });
+    // 참관인·자격 심사자의 권한으로는 찾을 수 없다
+    const observer = await ctx.login(sid(307), "오참관");
+    assert.equal((await grant(observer.id, "OBSERVER", d.electionId)).status, 201);
+    assert.equal((await find(observer.token, 306)).status, 403);
+    // 누구나 단체를 만들 수 있으므로, 확인되지 않은 단체의 권한으로는 한 시간에 30번까지만
+    const student = await ctx.login(sid(308), "아무개");
+    assert.equal((await ctx.call("POST", "/orgs", { token: student.token, body: { name: "아무 단체" } })).status, 201);
+    for (let i = 0; i < USER_LOOKUPS_PER_HOUR.other; i++) assert.equal((await find(student.token, 400 + i)).status, 200, String(i));
+    // 한꺼번에 보내도 넘지 못한다
+    const burst = await Promise.all(Array.from({ length: 8 }, (_, i) => find(student.token, 500 + i)));
+    assert.deepEqual(burst.map((r) => [r.status, r.body.code]), Array.from({ length: 8 }, () => [429, "TOO_MANY_LOOKUPS"]));
+    assert.equal(await lookups(student.id), USER_LOOKUPS_PER_HOUR.other);
+    assert.equal(await lookups(student.id, "user.lookup.denied"), 1, "거부 기록은 한 시간에 한 줄");
+    ctx.clock.advance(61 * 60_000);
+    assert.equal((await find(student.token, 306)).status, 200);
+    // 확인된 단체의 관리자는 더 많이 찾을 수 있다
+    assert.equal((await ctx.call("POST", `/orgs/${org.orgId}/verify`, { token: org.admin.token })).status, 200);
+    for (let i = 0; i <= USER_LOOKUPS_PER_HOUR.other; i++) assert.equal((await find(t, 400 + i)).status, 200, String(i));
+    assert.equal((await ctx.call("DELETE", `/orgs/${org.orgId}/verify`, { token: org.admin.token })).status, 200);
   });
 });

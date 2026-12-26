@@ -180,6 +180,28 @@ describe("선거의 공개 범위", () => {
     }
   });
 
+  it("ELECTORATE: 선거를 쿼리나 본문으로 가리키는 경로(감사 로그, 권한)도 없는 선거와 같은 답을 한다", async () => {
+    const outsider = tokens.outsider;
+    const someone = await ctx.login(sid(702), "아무개");
+    const id = (x: string) => x.replace("/elections/", "");
+    const calls = (e: string) => [
+      ctx.call("GET", `/audit?electionId=${id(e)}`, { token: outsider }),
+      ctx.call("GET", `/grants?resourceType=ELECTION&resourceId=${id(e)}`, { token: outsider }),
+      ctx.call("POST", "/grants", { token: outsider, body: { userId: someone.id, role: "OBSERVER", resourceType: "ELECTION", resourceId: id(e) } }),
+    ];
+    const [hidden, missing] = [await Promise.all(calls(published.ELECTORATE.E)), await Promise.all(calls(MISSING))];
+    hidden.forEach((r, i) => {
+      assert.equal(r.status, 404, String(i));
+      assert.deepEqual(r.body, missing[i].body, String(i));
+    });
+    // 볼 수 있는 선거에서는 전처럼 권한이 없다고 답한다
+    for (const v of ["PUBLIC", "MEMBERS"] as const) for (const r of await Promise.all(calls(published[v].E))) assert.equal(r.status, 403, v);
+    // 그 선거의 참관인·관리자는 전처럼 본다
+    assert.equal((await ctx.call("GET", `/audit?electionId=${published.ELECTORATE.id}`, { token: tokens.observer })).status, 200);
+    assert.equal((await ctx.call("GET", `/grants?resourceType=ELECTION&resourceId=${published.ELECTORATE.id}`, { token: tokens.manager })).status, 200);
+    assert.equal((await ctx.call("GET", `/grants?resourceType=ELECTION&resourceId=${published.ELECTORATE.id}`, { token: tokens.observer })).status, 403);
+  });
+
   it("목록: 공개 범위와 상관없이 선거인·위원·관리자에게만 나온다", async () => {
     const ids = Object.values(published).map((x) => x.id);
     const listed = async (who: Who) => ((await get("/elections", who)).body as { id: string }[]).filter((x) => ids.includes(x.id)).length;

@@ -209,6 +209,31 @@ describe("다자 승인", () => {
     ctx.clock.set(new Date());
   });
 
+  it("명부를 볼 수 없는 사람(참관인)에게는 명부를 바꾸는 요청의 대상과 사유를 가린다", async () => {
+    const { d, E } = await open({ approvalRules: { ROSTER_CHANGE_AFTER_FREEZE: 2, CANCEL: 2 } });
+    const observer = await ctx.login(sid(820), "참관인");
+    assert.equal((await ctx.call("POST", "/grants", { token: a.token, body: { userId: observer.id, role: "OBSERVER", resourceType: "ELECTION", resourceId: d.electionId } })).status, 201);
+    const proposed = await ctx.call("POST", `${E}/electorate/exclude`, { token: a.token, body: { studentId: sid(2), reason: "징계로 선거권 정지" } });
+    assert.equal(proposed.body.action.status, "PENDING");
+    assert.deepEqual([proposed.body.action.redacted, proposed.body.action.reason, proposed.body.action.change.studentId], [false, "징계로 선거권 정지", sid(2)]);
+    assert.equal((await ctx.call("POST", `${E}/cancel`, { token: a.token, body: { reason: "일정 변경" } })).body.action.status, "PENDING");
+
+    // 참관인은 명부를 볼 수 없다. 요청 목록에서도 누구에 관한 것인지, 왜인지는 보이지 않는다
+    assert.equal((await ctx.call("GET", `${E}/electorate`, { token: observer.token })).status, 403);
+    const seen = await ctx.call("GET", `${E}/actions`, { token: observer.token });
+    assert.equal(seen.status, 200);
+    assert.deepEqual(seen.body.map((x: { kind: string; reason: string; redacted: boolean; change: unknown; canDecide: boolean }) => [x.kind, x.reason, x.redacted, x.change, x.canDecide]), [
+      ["ROSTER_CHANGE_AFTER_FREEZE", "", true, { op: "EXCLUDE", studentId: null, name: null, category: null, was: null, rosterLabel: null, categoryFilter: null }, false],
+      ["CANCEL", "일정 변경", false, null, false], // 명부와 상관없는 요청의 사유는 그대로 보인다
+    ]);
+    assert.ok(!JSON.stringify(seen.body).includes(sid(2)));
+    // 자격을 심사하는 사람은 전처럼 본다
+    const full = (await ctx.call("GET", `${E}/actions`, { token: b.token })).body[0];
+    assert.deepEqual([full.redacted, full.reason, full.change.studentId, full.canDecide], [false, "징계로 선거권 정지", sid(2), true]);
+    const inbox = (await ctx.call("GET", "/pending-actions", { token: b.token })).body.find((x: { id: string }) => x.id === proposed.body.action.id);
+    assert.deepEqual([inbox.redacted, inbox.change.studentId], [false, sid(2)]);
+  });
+
   it("확정한 뒤에 새로 받은 권한으로는 승인도 반려도 할 수 없다: 발의자가 승인할 사람을 세워 수를 채울 수 없다", async () => {
     // 확정 전에 이 선거의 관리자로 세운 사람은 승인할 수 있다
     const d = await setupDraft(ctx, org, { count: 4, trustees: 2, opensInMs: -HOUR, durationMs: 10 * HOUR, approvalRules: { CANCEL: 3 } });
